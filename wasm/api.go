@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"syscall/js"
 	"unsafe"
 )
@@ -14,6 +15,9 @@ import (
 func register(g js.Value) {
 	api := g.Get("Object").New()
 	api.Set("version", js.FuncOf(func(js.Value, []js.Value) any { return Version }))
+	// goVersion 是编译这份 wasm 的 Go 工具链版本（runtime.Version()）。
+	// JS loader 用它和 wasm_exec.js 做配套校验：胶水必须来自同一工具链。
+	api.Set("goVersion", js.FuncOf(func(js.Value, []js.Value) any { return runtime.Version() }))
 	api.Set("decode", js.FuncOf(func(_ js.Value, a []js.Value) any { return handle(a, true) }))
 	api.Set("metadata", js.FuncOf(func(_ js.Value, a []js.Value) any { return handle(a, false) }))
 	g.Set("simpleGrib", api)
@@ -115,28 +119,31 @@ func copyFromJS(u8 js.Value) []byte {
 	return out
 }
 
-// typedArray 用一个 ArrayBuffer 做桥：CopyBytesToJS 只认 Uint8Array，
-// 所以先拷进 Uint8Array 视图，再用同一块 buffer 建出目标 TypedArray。
-// wasm 内存是小端，float32/float64 的字节序与 JS 一致。
-func typedArray(elem string, n, width int, fill func(dst []byte)) js.Value {
+// typedArray 把 src 直接拷进 JS ArrayBuffer 并包装成目标 TypedArray。
+// CopyBytesToJS 只认 Uint8Array 目标，所以先建 Uint8Array 视图写入，再用
+// 同一块 buffer 建出 Float32Array / Float64Array。src 是 wasm 内存里切片
+// 的字节视图，不再额外分配一份 Go 侧中转缓冲。wasm 内存是小端，
+// float32/float64 的字节序与 JS 一致。
+func typedArray(elem string, n, width int, src []byte) js.Value {
 	buf := js.Global().Get("ArrayBuffer").New(n * width)
 	if n > 0 {
-		dst := make([]byte, n*width)
-		fill(dst)
-		js.CopyBytesToJS(js.Global().Get("Uint8Array").New(buf), dst)
+		js.CopyBytesToJS(js.Global().Get("Uint8Array").New(buf), src)
 	}
 	return js.Global().Get(elem).New(buf)
 }
 
 func float32Array(v []float32) js.Value {
-	return typedArray("Float32Array", len(v), 4, func(dst []byte) {
-		// unsafe 重解释：float32 切片 -> 原始字节，避免逐元素 binary 编码。
-		copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4))
-	})
+	var raw []byte
+	if len(v) > 0 {
+		raw = unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4)
+	}
+	return typedArray("Float32Array", len(v), 4, raw)
 }
 
 func float64Array(v []float64) js.Value {
-	return typedArray("Float64Array", len(v), 8, func(dst []byte) {
-		copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*8))
-	})
+	var raw []byte
+	if len(v) > 0 {
+		raw = unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*8)
+	}
+	return typedArray("Float64Array", len(v), 8, raw)
 }

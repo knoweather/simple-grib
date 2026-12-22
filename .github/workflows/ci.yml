@@ -79,6 +79,12 @@ jobs:
         # The wrapper ships with the toolchain; on Linux it is executable as-is.
         # Host-only checks (spawning a native go, fuzzing) skip themselves.
         run: go test -count=1 -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./...
+      - name: Build wasm module and matching glue for JS SDK tests
+        run: |
+          go build -trimpath -ldflags="-s -w" -o wasm/grib.wasm ./wasm
+          cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" wasm/wasm_exec.js
+      - name: Test JS loader/SDK under Node
+        run: node --test wasm/loader.test.mjs
 
   generated:
     name: generated files in sync

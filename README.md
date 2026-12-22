@@ -223,13 +223,13 @@ a byte stream in the frontend — data never leaves the browser, no backend
 needed. Entry point in [`wasm/`](wasm/README.md).
 
 ```sh
-GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o wasm/grib.wasm ./wasm
+GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o wasm/grib.wasm ./wasm
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" wasm/ # glue must match the Go version
 cd wasm && python3 -m http.server 8000 # open http://localhost:8000/viewer.html
 ```
 
 To skip the server step, build a single-file bundle (inlined glue + gzipped
-wasm ≈ 1.9 MB, just double-click it):
+wasm ≈ 3.5 MB, just double-click it):
 
 ```sh
 go run ./wasm/tools/mkstandalone -html wasm/viewer.html -wasm wasm/grib.wasm \
@@ -237,12 +237,18 @@ go run ./wasm/tools/mkstandalone -html wasm/viewer.html -wasm wasm/grib.wasm \
 ```
 
 ```js
-const res = simpleGrib.decode(new Uint8Array(await file.arrayBuffer()),
- { values: true, points: true, perPoint: true });
+// Generic loader/SDK (wasm/loader.js): loads the wasm, matches wasm_exec.js, returns Promises/TypedArrays
+const sdk = await SimpleGribLoader.load({ wasm: "grib.wasm", glue: "wasm_exec.js" });
+const res = await sdk.decode(file, { values: true, points: true, perPoint: true });
 res.messages[0].product.parameterName; // "Temperature"
+res.messages[0].product.shortName; // "t" (ecCodes concept lookup); paramId = 130
+res.messages[0].product.level1; // { type, typeName, levelValue, scale, hasValue }
 res.messages[0].values; // Float32Array
 res.messages[0].grid.lats; // Float64Array (same order as values with perPoint)
 ```
+
+The raw synchronous API (`simpleGrib.decode` / `simpleGrib.metadata` / `simpleGrib.goVersion`)
+remains available; see [`wasm/README.md`](wasm/README.md) for loader options, glue matching and error codes.
 
 `wasm/viewer.html` is a ready-made single-file viewer: **drop a `.grib2` and
 see results** — message list, identification/product/grid metadata

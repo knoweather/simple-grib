@@ -214,6 +214,7 @@
 
 <div id="overlay">松手即可解析</div>
 
+<script src="loader.js"></script>
 <script src="wasm_exec.js"></script>
 <script>/* WBGRIB:PAYLOAD */</script>
 <script>
@@ -224,41 +225,27 @@ const $ = (id) => document.getElementById(id);
 const statusEl = $("status");
 
 // ============================================================ 1. 启动 wasm
+// api 是 SimpleGribLoader 返回的 SDK：decode/metadata 返回 Promise，
+// 结果里的 values / grid.lats / grid.lons 都是 TypedArray（见 wasm/loader.js）。
 let api = null;
 
-function b64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-// 单文件版把 gzip 后的 wasm 以 base64 内联在 __WBGRIB_WASM_GZ__ 里；
-// 常规版直接 fetch 同目录的 grib.wasm。两条路最终都拿到模块字节。
-async function wasmBytes() {
-  if (typeof window.__WBGRIB_WASM_GZ__ === "string") {
-    const gz = b64ToBytes(window.__WBGRIB_WASM_GZ__);
-    const ds = new DecompressionStream("gzip");
-    const stream = new Blob([gz]).stream().pipeThrough(ds);
-    return await new Response(stream).arrayBuffer();
-  }
-  const r = await fetch("grib.wasm");
-  if (!r.ok) throw new Error("拿不到 grib.wasm（HTTP " + r.status + "）");
-  return await r.arrayBuffer();
-}
-
 async function boot() {
-  if (typeof Go === "undefined") {
+  if (typeof SimpleGribLoader === "undefined") {
+    statusEl.innerHTML = '<span class="err">缺少 loader.js</span> —— 见 wasm/README.md 的构建步骤';
+    return;
+  }
+  if (typeof globalThis.Go !== "function") {
     statusEl.innerHTML = '<span class="err">缺少 wasm_exec.js</span> —— 见 wasm/README.md 的构建步骤';
     return;
   }
   try {
-    const go = new Go();
-    const bytes = await wasmBytes();
-    const { instance } = await WebAssembly.instantiate(bytes, go.importObject);
-    go.run(instance); // main 里 select{} 阻塞，这里不 await
-    api = globalThis.simpleGrib;
-    statusEl.innerHTML = '<span class="ok">就绪</span> · 绑定层 v' + api.version();
+    // 单文件版把 gzip 后的 wasm 以 base64 内联在 __WBGRIB_WASM_GZ__ 里；
+    // 常规版直接取同目录的 grib.wasm。胶水已由上面的 <script> 预加载。
+    const wasm = typeof window.__WBGRIB_WASM_GZ__ === "string"
+      ? { gzipBase64: window.__WBGRIB_WASM_GZ__ }
+      : "grib.wasm";
+    api = await SimpleGribLoader.load({ wasm, glue: globalThis.Go });
+    statusEl.innerHTML = '<span class="ok">就绪</span> · 绑定层 v' + esc(api.version()) + " · Go " + esc(api.goVersion());
     $("btnSample").disabled = false;
     const q = new URLSearchParams(location.search);
     if (q.get("sample") !== null) loadSample(parseInt(q.get("sample"), 10) || 0);
@@ -326,7 +313,7 @@ async function load(file) {
   let res;
   try {
     // perPoint：坐标展开成与 values 逐点同序，前端不必操心扫描方向
-    res = api.decode(new Uint8Array(buf), { values: true, points: true, perPoint: true });
+    res = await api.decode(new Uint8Array(buf), { values: true, points: true, perPoint: true });
   } catch (e) {
     statusEl.innerHTML = '<span class="err">解码抛异常：' + esc(e.message) + "</span>";
     return;
@@ -449,6 +436,8 @@ function renderMeta(m) {
       m.edition === 1
         ? ["参数", "<b>" + esc(p.parameterName || "—") + "</b> <span class='dim'>(GRIB1 表 2 码 " + p.parameterNumber + (p.parameterName ? "" : "，未注册参数表") + ")</span>"]
         : ["参数", "<b>" + esc(p.parameterName || "—") + "</b> <span class='dim'>(category " + p.parameterCategory + " · number " + p.parameterNumber + ")</span>"],
+      // shortName/paramId 由 Go 侧 paramdb 概念查询带出（与 ecCodes 同源）
+      ["参数标识", "<b>" + esc(p.shortName || "unknown") + "</b> <span class='dim'>· paramId " + (p.paramId || 0) + "</span>"],
       m.edition === 1
         ? ["product 模板", "<span class='dim'>不适用（GRIB1 无产品模板）</span>"]
         : ["product 模板", "4." + p.templateNumber + " <span class='dim'>" + esc(p.templateName || "") + "</span>"],
@@ -487,16 +476,22 @@ function renderMeta(m) {
   $("meta").innerHTML = out.join("");
 }
 
+// 层值：levelValue 是解码后的数值（scale 是旧版同值别名，留作兜底）。
+function levelValueOf(lv) {
+  return lv.levelValue !== undefined ? lv.levelValue : lv.scale;
+}
+
 function levelText(lv) {
   const name = lv.typeName ? esc(lv.typeName) + " <span class='dim'>(" + lv.type + ")</span>" : "type " + lv.type;
   if (!lv.hasValue) return name + " <span class='dim'>· 无值</span>";
-  const hPa = lv.type === 100 ? " <span class='dim'>(" + (lv.scale / 100).toFixed(0) + " hPa)</span>" : "";
-  return name + " · " + lv.scale + hPa;
+  const val = levelValueOf(lv);
+  const hPa = lv.type === 100 ? " <span class='dim'>(" + (val / 100).toFixed(0) + " hPa)</span>" : "";
+  return name + " · " + val + hPa;
 }
 
 // 纯文本版层描述（列表里用，不带 HTML）
 function plainLevel(lv) {
-  if (lv.type === 100 && lv.hasValue) return (lv.scale / 100).toFixed(0) + " hPa";
+  if (lv.type === 100 && lv.hasValue) return (levelValueOf(lv) / 100).toFixed(0) + " hPa";
   if (lv.typeName) return lv.typeName;
   return "层 " + lv.type;
 }

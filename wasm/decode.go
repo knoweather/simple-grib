@@ -10,11 +10,12 @@ import (
 	grib "github.com/knoweather/simple-grib"
 	"github.com/knoweather/simple-grib/grib1"
 	"github.com/knoweather/simple-grib/grid"
+	"github.com/knoweather/simple-grib/paramdb"
 	"github.com/knoweather/simple-grib/spec"
 )
 
 // Version 是 wasm 绑定层的版本号（与库本身独立，绑定层接口变更时 +1）。
-const Version = "0.1.0"
+const Version = "0.1.2"
 
 // Options 控制解码深度。三者都可关闭以省时间/内存：
 //   - Values=false 时只出元数据，不碰 section 7（大文件秒回）；
@@ -88,11 +89,20 @@ type identInfo struct {
 }
 
 type productInfo struct {
-	TemplateNumber          int           `json:"templateNumber"`
-	TemplateName            string        `json:"templateName,omitempty"`
-	ParameterCategory       int           `json:"parameterCategory"`
-	ParameterNumber         int           `json:"parameterNumber"`
-	ParameterName           string        `json:"parameterName"`
+	TemplateNumber    int    `json:"templateNumber"`
+	TemplateName      string `json:"templateName,omitempty"`
+	ParameterCategory int    `json:"parameterCategory"`
+	ParameterNumber   int    `json:"parameterNumber"`
+	ParameterName     string `json:"parameterName"`
+	// ShortName / ParamID 来自 paramdb 概念查询，与 ecCodes 的 shortName/paramId
+	// 同源同义（同参数号在不同层/不同统计类型下 shortName 可能不同，如 2t vs t）。
+	// 前端按"参数 + 层次"分组或起变量名直接用它们，不必在 JS 里重查表。
+	// 概念链没命中时与 ecCodes 一致：shortName="unknown"、paramId=0（见 paramdb.Unknown）。
+	ShortName string `json:"shortName"`
+	ParamID   int    `json:"paramId"`
+	// Unit 是 ecCodes 拼写的参数单位（paramdb units 键，如 K、m s-1、kg m-2 s-1）。
+	// 概念链没命中时缺省（空串），由前端决定是否提示补全。
+	Unit                    string        `json:"unit,omitempty"`
 	TypeOfGeneratingProcess int           `json:"typeOfGeneratingProcess"`
 	NV                      int           `json:"nv"`
 	ForecastTime            *forecastInfo `json:"forecastTime,omitempty"`
@@ -108,10 +118,15 @@ type forecastInfo struct {
 }
 
 type levelInfo struct {
-	Type     int     `json:"type"`
-	TypeName string  `json:"typeName,omitempty"` // 表 4.5 的名字
-	Scale    float64 `json:"scale"`
-	HasValue bool    `json:"hasValue"`
+	Type     int    `json:"type"`
+	TypeName string `json:"typeName,omitempty"` // 表 4.5 的名字
+	// Scale 是历史字段名：它本来就是解码后的层数值（同 LevelValue），保留给旧调用方。
+	Scale float64 `json:"scale"`
+	// LevelValue 是解码后的层数值：scaleFactor 已作用到 scaledValue 上
+	// （如 100 层 500 hPa → 50000，单位由 TypeName 决定）。
+	// HasValue=false（层值缺失，WMO Note 168）时该字段缺省——0 是合法层值，不能拿 0 当缺失。
+	LevelValue *float64 `json:"levelValue,omitempty"`
+	HasValue   bool     `json:"hasValue"`
 }
 
 type gridInfo struct {
@@ -207,7 +222,7 @@ func decodeMessage(fl *grib.File, i int, opts Options) msgResult {
 	if p, err := m.Product(); err != nil {
 		out.Errors = append(out.Errors, "product: "+err.Error())
 	} else {
-		out.Product = productOf(p)
+		out.Product = productOf(m, p)
 	}
 	if dr, err := m.DataRep(); err != nil {
 		out.Errors = append(out.Errors, "dataRep: "+err.Error())
@@ -242,13 +257,15 @@ func decodeMessage(fl *grib.File, i int, opts Options) msgResult {
 
 	if opts.Values {
 		if m.Edition() == 1 {
-			// GRIB1 原生精度是 float64（见 msgResult.Values64 的说明）。
-			vals, err := m.Values64()
+			// GRIB1 原生精度是 float64（见 msgResult.Values64 的说明）；统计量
+			// 在解包循环里一并累计，不再单独扫描一遍结果数组。
+			g1, _ := m.GRIB1()
+			vals, st, err := g1.Values64WithStats()
 			if err != nil {
 				out.Errors = append(out.Errors, "values: "+err.Error())
 			} else {
 				out.Values64 = vals
-				out.Stats = statsOf64(vals)
+				out.Stats = &stats{Count: st.Count, Min: st.Min, Max: st.Max, Mean: st.Mean, NaNCount: st.NaNCount}
 			}
 		} else {
 			vals, err := m.Values()
@@ -286,14 +303,26 @@ func identOf(id *grib.Identification) *identInfo {
 
 // productOf 映射 product。码空间随版本不同：GRIB2 的层类型码查表 4.5、
 // GRIB1 查表 3；GRIB1 没有产品模板号（给 -1，名字标注"不适用"）。
-func productOf(p *grib.Product) *productInfo {
+// shortName/paramId 走 paramdb 概念查询（GRIB1/GRIB2 都支持），失败时退回
+// ecCodes 的未命中视图（"unknown"/0），不额外记错——identification/product
+// 本身的失败已经由调用方单独记进 Errors。
+func productOf(m *grib.Message, p *grib.Product) *productInfo {
 	out := &productInfo{
 		TemplateNumber:          p.TemplateNumber,
 		ParameterCategory:       p.ParameterCategory,
 		ParameterNumber:         p.ParameterNumber,
 		ParameterName:           p.ParameterName,
+		ShortName:               paramdb.Unknown,
+		ParamID:                 0,
 		TypeOfGeneratingProcess: p.TypeOfGeneratingProcess,
 		NV:                      p.NV,
+	}
+	if q, err := paramdb.QueryFrom(m); err == nil {
+		out.ShortName = paramdb.ShortNameOrUnknown(q)
+		out.ParamID = paramdb.ParamIDOrZero(q)
+		if u, ok := paramdb.Units(q); ok && u != "" && u != paramdb.Unknown {
+			out.Unit = u
+		}
 	}
 	if p.Edition == 1 {
 		out.TemplateName = "not applicable in GRIB1"
@@ -325,6 +354,10 @@ func levelOf(lv *grib.Level, edition int) *levelInfo {
 		Type:     lv.Type,
 		Scale:    lv.Scale,
 		HasValue: lv.HasValue,
+	}
+	if lv.HasValue {
+		v := lv.Scale // 解码后的层值；指针保证值为 0（如地面 0 m）时也出现在 JSON 里
+		out.LevelValue = &v
 	}
 	if edition == 1 {
 		out.TypeName = grib1.LevelTypeName(lv.Type)
@@ -409,38 +442,6 @@ func coordinates(g *grid.Definition, forcePerPoint bool) (lats, lons []float64, 
 		mode = "perPoint"
 	}
 	return lats, lons, mode, nil
-}
-
-// statsOf64 是 statsOf 的 float64 版本，给 GRIB1 原生精度数值用。
-func statsOf64(v []float64) *stats {
-	s := &stats{Count: len(v)}
-	if len(v) == 0 {
-		return s
-	}
-	s.Min = math.Inf(1)
-	s.Max = math.Inf(-1)
-	var sum float64
-	var n int
-	for _, x := range v {
-		if math.IsNaN(x) {
-			s.NaNCount++
-			continue
-		}
-		if x < s.Min {
-			s.Min = x
-		}
-		if x > s.Max {
-			s.Max = x
-		}
-		sum += x
-		n++
-	}
-	if n == 0 {
-		s.Min, s.Max, s.Mean = 0, 0, 0
-		return s
-	}
-	s.Mean = sum / float64(n)
-	return s
 }
 
 // statsOf 统计数值摘要。NaN 不计入 min/max/mean（气象场里 NaN 就是缺测），

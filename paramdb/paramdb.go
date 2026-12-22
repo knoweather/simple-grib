@@ -129,10 +129,23 @@ type entry struct {
 // 'tpg1'（8 条件）虽然排在文件开头，仍然赢过后面的 'tp'（5 条件）。
 // （文件头注释 "get returns the LAST match" 说的是重复 token 的集合赋值，
 // 与 get 的 best-match 语义是两回事。）
-type concept []entry
+//
+// 条目表动辄上万行，逐条扫太慢。建表时按一个高区分度条件键（GRIB2 是
+// parameterNumber，GRIB1 是 indicatorOfParameter）分桶；条件里不含该键的
+// 少数通配条目放在 rest。查询时只检查命中的桶 + rest，并按原下标升序合并
+// 遍历，因此候选集与原全表扫描完全一致，平手取后者的顺序也不变。
+type concept struct {
+	entries []entry
+	key     string           // 建索引的条件键；空串表示不分桶
+	buckets map[string][]int // 规范化取值 -> 条目下标（升序）
+	rest    []int            // 条件里不含 key 的条目下标（升序）
+}
 
-func build(list []genEntry) concept {
-	c := make(concept, len(list))
+func build(list []genEntry, indexKey string) concept {
+	c := concept{entries: make([]entry, len(list)), key: indexKey}
+	if indexKey != "" {
+		c.buckets = make(map[string][]int)
+	}
 	for i, e := range list {
 		packed := genConds[e.conds]
 		var conds []kv
@@ -143,9 +156,33 @@ func build(list []genEntry) concept {
 			eq := strings.Index(frag, "=")
 			conds = append(conds, kv{key: frag[:eq], val: frag[eq+1:]})
 		}
-		c[i] = entry{conds: conds, result: e.result}
+		c.entries[i] = entry{conds: conds, result: e.result}
+		if indexKey == "" {
+			continue
+		}
+		bucketed := false
+		for _, kv := range conds {
+			if kv.key == indexKey {
+				v := indexValue(kv.val)
+				c.buckets[v] = append(c.buckets[v], i)
+				bucketed = true
+				break
+			}
+		}
+		if !bucketed {
+			c.rest = append(c.rest, i)
+		}
 	}
 	return c
+}
+
+// indexValue 把可解析为整数的取值规范成十进制，与 valueEq 的整数比较语义
+// 对齐（手造 Map 的 "00" 与条件里的 "0" 必须落在同一桶）；非整数原样保留。
+func indexValue(v string) string {
+	if n, err := strconv.Atoi(v); err == nil {
+		return strconv.Itoa(n)
+	}
+	return v
 }
 
 // tiers 是概念链：层与层之间"第一个有命中的层胜出"（fallback 语义——
@@ -163,8 +200,8 @@ func (t tiers) lookup(q Map) (string, bool) {
 }
 
 // buildTiers 把生成条目按 tier 字段分组并各自展开；生成数据按层级升序
-// 追加，分组保持该顺序。
-func buildTiers(list []genEntry) tiers {
+// 追加，分组保持该顺序。indexKey 见 concept 的说明，空串表示不分桶。
+func buildTiers(list []genEntry, indexKey string) tiers {
 	byTier := map[int][]genEntry{}
 	var order []int
 	for _, e := range list {
@@ -175,21 +212,52 @@ func buildTiers(list []genEntry) tiers {
 	}
 	out := make(tiers, 0, len(order))
 	for _, t := range order {
-		out = append(out, build(byTier[t]))
+		out = append(out, build(byTier[t], indexKey))
 	}
 	return out
 }
 
 // lookup 在一个层级内做 best-match：全部条件命中的候选里条件数最多者
 // 胜出，平手取后者（对齐 ecCodes concept_evaluate 的 `cnt >= match`）。
-func (c concept) lookup(q Map) (string, bool) {
+func (c *concept) lookup(q Map) (string, bool) {
+	if c.key == "" {
+		return c.lookupAll(q)
+	}
+	var bucket []int
+	if v, ok := q[c.key]; ok {
+		bucket = c.buckets[indexValue(v)]
+	}
+	ri, bi := 0, 0
 	best := ""
 	bestCnt := -1
 	found := false
-	for i := range c {
-		if cnt, ok := c[i].matchCount(q); ok {
+	for ri < len(c.rest) || bi < len(bucket) {
+		var idx int
+		if bi >= len(bucket) || (ri < len(c.rest) && c.rest[ri] < bucket[bi]) {
+			idx = c.rest[ri]
+			ri++
+		} else {
+			idx = bucket[bi]
+			bi++
+		}
+		if cnt, ok := c.entries[idx].matchCount(q); ok {
 			if cnt >= bestCnt { // 平手取后者，与 ecCodes 的 >= 一致
-				best, bestCnt, found = c[i].result, cnt, true
+				best, bestCnt, found = c.entries[idx].result, cnt, true
+			}
+		}
+	}
+	return best, found
+}
+
+// lookupAll 是未建索引时的全表扫描。
+func (c *concept) lookupAll(q Map) (string, bool) {
+	best := ""
+	bestCnt := -1
+	found := false
+	for i := range c.entries {
+		if cnt, ok := c.entries[i].matchCount(q); ok {
+			if cnt >= bestCnt {
+				best, bestCnt, found = c.entries[i].result, cnt, true
 			}
 		}
 	}
@@ -228,18 +296,21 @@ func valueEq(a, b string) bool {
 
 // 概念表在 init 里从生成数据解开一次。
 var (
-	shortNameG2 = buildTiers(genShortNameGrib2)
-	nameG2      = buildTiers(genNameGrib2)
-	paramIdG2   = buildTiers(genParamIdGrib2)
-	unitsG2     = buildTiers(genUnitsGrib2)
+	// GRIB2 概念按 parameterNumber 分桶，GRIB1 按 indicatorOfParameter 分桶：
+	// 两键分别出现在 99.7% / 100% 的条目里，且取值分散（数百个桶），
+	// 候选集从两万行缩到百行以内。小表（typeOfLevel）不分桶。
+	shortNameG2 = buildTiers(genShortNameGrib2, "parameterNumber")
+	nameG2      = buildTiers(genNameGrib2, "parameterNumber")
+	paramIdG2   = buildTiers(genParamIdGrib2, "parameterNumber")
+	unitsG2     = buildTiers(genUnitsGrib2, "parameterNumber")
 
-	shortNameG1 = buildTiers(genShortNameGrib1)
-	nameG1      = buildTiers(genNameGrib1)
-	paramIdG1   = buildTiers(genParamIdGrib1)
-	unitsG1     = buildTiers(genUnitsGrib1)
+	shortNameG1 = buildTiers(genShortNameGrib1, "indicatorOfParameter")
+	nameG1      = buildTiers(genNameGrib1, "indicatorOfParameter")
+	paramIdG1   = buildTiers(genParamIdGrib1, "indicatorOfParameter")
+	unitsG1     = buildTiers(genUnitsGrib1, "indicatorOfParameter")
 
-	typeOfLevelG2 = buildTiers(genTypeOfLevelGrib2)
-	typeOfLevelG1 = buildTiers(genTypeOfLevelGrib1)
+	typeOfLevelG2 = buildTiers(genTypeOfLevelGrib2, "")
+	typeOfLevelG1 = buildTiers(genTypeOfLevelGrib1, "")
 )
 
 // ShortName 返回参数短名（ecCodes 的 shortName 键）：如 2t、t、tp、msl。

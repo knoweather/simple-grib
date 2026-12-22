@@ -169,13 +169,26 @@ func (m *Message) Grid() (*grid.Definition, error) {
 // When a bitmap (section 3) exists, the returned slice has one entry per grid point
 // with NaN at missing points — matching the GRIB2 Values() behavior.
 func (m *Message) Values64() ([]float64, error) {
+	vals, _, err := m.values64()
+	return vals, err
+}
+
+// Values64WithStats is Values64 plus the summary statistics of the expanded field,
+// equal to what a separate pass over the returned slice would give. The statistics
+// are accumulated while unpacking, so callers that need both avoid a second
+// traversal of the field.
+func (m *Message) Values64WithStats() ([]float64, Stats, error) {
+	return m.values64()
+}
+
+func (m *Message) values64() ([]float64, Stats, error) {
 	g, err := m.Grid()
 	if err != nil {
-		return nil, err
+		return nil, Stats{}, err
 	}
 	numPoints := g.NumPoints()
 	if numPoints == 0 {
-		return nil, fmt.Errorf("grib1: message %d: grid template %d yields no point count, cannot size the data",
+		return nil, Stats{}, fmt.Errorf("grib1: message %d: grid template %d yields no point count, cannot size the data",
 			m.index, g.TemplateNumber())
 	}
 
@@ -183,14 +196,14 @@ func (m *Message) Values64() ([]float64, error) {
 	// constant fields (bitsPerValue 0) take the count from the grid or bitmap.
 	n, err := m.bds.numCodedValues()
 	if err != nil {
-		return nil, fmt.Errorf("grib1: message %d: %w", m.index, err)
+		return nil, Stats{}, fmt.Errorf("grib1: message %d: %w", m.index, err)
 	}
 	constant := n < 0
 
 	var expect int
 	if m.bms != nil {
 		if m.bms.NumPoints() != numPoints {
-			return nil, fmt.Errorf("grib1: message %d: bitmap covers %d points but the grid has %d",
+			return nil, Stats{}, fmt.Errorf("grib1: message %d: bitmap covers %d points but the grid has %d",
 				m.index, m.bms.NumPoints(), numPoints)
 		}
 		expect = m.bms.Count()
@@ -200,16 +213,16 @@ func (m *Message) Values64() ([]float64, error) {
 	if constant {
 		n = expect
 	} else if n != expect {
-		return nil, fmt.Errorf("grib1: message %d: section 4 encodes %d values but %s expects %d",
+		return nil, Stats{}, fmt.Errorf("grib1: message %d: section 4 encodes %d values but %s expects %d",
 			m.index, n, map[bool]string{true: "the bitmap", false: "the grid"}[m.bms != nil], expect)
 	}
 
-	coded, err := m.bds.unpack(n, m.prod.DecimalScaleFactor)
+	coded, st, err := m.bds.unpack(n, m.prod.DecimalScaleFactor)
 	if err != nil {
-		return nil, fmt.Errorf("grib1: message %d: %w", m.index, err)
+		return nil, Stats{}, fmt.Errorf("grib1: message %d: %w", m.index, err)
 	}
 	if m.bms == nil {
-		return coded, nil
+		return coded, st, nil
 	}
 
 	// Expand the bitmap: present points take the coded values in order, missing
@@ -224,7 +237,11 @@ func (m *Message) Values64() ([]float64, error) {
 			out[i] = math.NaN()
 		}
 	}
-	return out, nil
+	// Bitmap gaps are NaN points in the expanded field: they add to the count and
+	// NaNCount but never touch Min/Max/Mean.
+	st.Count = numPoints
+	st.NaNCount += numPoints - len(coded)
+	return out, st, nil
 }
 
 // Values is the float32 view of Values64, kept for API parity with the existing

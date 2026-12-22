@@ -51,8 +51,8 @@ var (
 )
 
 func init() {
-	mtg2ViaConcept = buildTiers(genMTG2Via)
-	mtg2SwitchConcept = buildTiers(genMTG2Switch)
+	mtg2ViaConcept = buildTiers(genMTG2Via, "")
+	mtg2SwitchConcept = buildTiers(genMTG2Switch, "")
 }
 
 // MTG2Switch 返回 ecCodes 的 MTG2Switch（0/1/2）。q 需含 tablesVersion /

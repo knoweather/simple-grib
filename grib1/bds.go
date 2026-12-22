@@ -3,8 +3,6 @@ package grib1
 import (
 	"fmt"
 	"math"
-
-	"github.com/knoweather/simple-grib/internal/octetio"
 )
 
 // Section 4 (BDS) flag bits in the high nibble of octet 4 (WMO table 11; bit 1 = MSB).
@@ -131,35 +129,148 @@ func (d *Data) numCodedValues() (int, error) {
 	return bits / d.BitsPerValue, nil
 }
 
+// Stats summarizes decoded field values. NaN (missing points produced by
+// bitmap expansion, or a value formula that overflows to NaN) is counted in
+// NaNCount and excluded from Min/Max/Mean. Count is the number of points in
+// the expanded field; with no finite or infinite values, Min/Max/Mean are 0.
+type Stats struct {
+	Count    int
+	Min      float64
+	Max      float64
+	Mean     float64
+	NaNCount int
+}
+
+// statAcc is the running accumulator for Stats, updated in the same loop that
+// writes decoded values (a separate pass would re-read the whole result array).
+type statAcc struct {
+	count, nans int
+	min, max    float64
+	sum         float64
+	n           int
+}
+
+func newStatAcc() statAcc {
+	return statAcc{min: math.Inf(1), max: math.Inf(-1)}
+}
+
+func (a *statAcc) add(x float64) {
+	// Bitcast round-trip pins x as a materialized value: otherwise inlining lets
+	// the FMA-contraction pass on GOAMD64=v3 fuse `sum += x` with the value's
+	// multiply, and Mean drifts by 1 ulp from a separate scan of the slice.
+	x = math.Float64frombits(math.Float64bits(x))
+	a.count++
+	if math.IsNaN(x) {
+		a.nans++
+		return
+	}
+	if x < a.min {
+		a.min = x
+	}
+	if x > a.max {
+		a.max = x
+	}
+	a.sum += x
+	a.n++
+}
+
+func (a *statAcc) stats() Stats {
+	s := Stats{Count: a.count, NaNCount: a.nans}
+	if a.n == 0 {
+		return s
+	}
+	s.Min, s.Max = a.min, a.max
+	s.Mean = a.sum / float64(a.n)
+	return s
+}
+
 // unpack reads n coded values from the simple-packed bit stream (bitmap not
-// expanded) and converts each X to a physical value with the section 4 formula:
+// expanded), converts each X to a physical value with the section 4 formula,
+// and accumulates the summary statistics in the same pass:
 //
 //	Y = (R + X · 2^E) · 10^(−D)
 //
 // where R is the IBM float32 reference value, E the binary scale factor and D the
 // decimal scale factor from the PDS.
-func (d *Data) unpack(n int, decimalScale int) ([]float64, error) {
+//
+// The payload length is validated once up front so the value loops need no
+// per-value error path. Widths 8/16/32 read whole bytes; every other width uses
+// a 64-bit sliding window (one shift and mask per value). The arithmetic
+// expression and its evaluation order are unchanged from the per-bit decoder.
+func (d *Data) unpack(n int, decimalScale int) ([]float64, Stats, error) {
 	out := make([]float64, n)
+	acc := newStatAcc()
 	if d.BitsPerValue == 0 {
 		// constant field: no X values, every point equals R·10^(−D).
 		v := d.Reference * math.Pow(10, float64(-decimalScale))
 		for i := range out {
 			out[i] = v
+			acc.add(v)
 		}
-		return out, nil
+		return out, acc.stats(), nil
+	}
+
+	W := d.BitsPerValue
+	payload := d.Payload
+	if int64(n)*int64(W) > int64(len(payload))*8 {
+		// Reproduce the per-bit reader's failure location and message.
+		avail := len(payload) * 8
+		i := avail / W
+		return nil, Stats{}, fmt.Errorf("grib1: section 4: reading coded value %d of %d: octetio: BitReader.ReadU: need %d bits, only %d remain",
+			i, n, W, avail-i*W)
 	}
 
 	// Hoist the scale factors out of the bit-stream loop to avoid a Pow call per point.
 	binScale := math.Pow(2, float64(d.BinaryScale))
 	decScale := math.Pow(10, float64(-decimalScale))
+	ref := d.Reference
 
-	br := octetio.NewBitReader(d.Payload)
-	for i := 0; i < n; i++ {
-		x, err := br.ReadU(d.BitsPerValue)
-		if err != nil {
-			return nil, fmt.Errorf("grib1: section 4: reading coded value %d of %d: %w", i, n, err)
+	switch W {
+	case 8:
+		for i := 0; i < n; i++ {
+			v := (ref + float64(payload[i])*binScale) * decScale
+			out[i] = v
+			acc.add(v)
 		}
-		out[i] = (d.Reference + float64(x)*binScale) * decScale
+	case 16:
+		j := 0
+		for i := 0; i < n; i++ {
+			x := uint32(payload[j])<<8 | uint32(payload[j+1])
+			j += 2
+			v := (ref + float64(x)*binScale) * decScale
+			out[i] = v
+			acc.add(v)
+		}
+	case 32:
+		j := 0
+		for i := 0; i < n; i++ {
+			x := uint32(payload[j])<<24 | uint32(payload[j+1])<<16 | uint32(payload[j+2])<<8 | uint32(payload[j+3])
+			j += 4
+			v := (ref + float64(x)*binScale) * decScale
+			out[i] = v
+			acc.add(v)
+		}
+	default:
+		// Sliding window: at the start of each iteration the unread stream bits
+		// occupy win[0, nbits) with the oldest bit at nbits-1; refilling adds
+		// 8 fresh bits at the bottom. nbits stays in [0, W+7] (W <= 32), so no
+		// valid bit is shifted out of the 64-bit register.
+		var win uint64
+		nbits := 0
+		pos := 0
+		mask := uint64(1)<<uint(W) - 1
+		for i := 0; i < n; i++ {
+			for nbits < W {
+				win = win<<8 | uint64(payload[pos])
+				pos++
+				nbits += 8
+			}
+			x := uint32((win >> uint(nbits-W)) & mask)
+			nbits -= W
+			v := (ref + float64(x)*binScale) * decScale
+			out[i] = v
+			acc.add(v)
+		}
 	}
-	return out, nil
+	return out, acc.stats(), nil
 }

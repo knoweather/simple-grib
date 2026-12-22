@@ -1,11 +1,12 @@
 // mkstandalone 把 wasm/viewer.html 打成"双击就能用"的单文件版本：
-// 内联 wasm_exec.js，并把 grib.wasm 用 gzip + base64 塞进页面。
+// 内联 loader.js 与 wasm_exec.js，并把 grib.wasm 用 gzip + base64 塞进页面。
 //
 // 用法（在仓库根目录）：
 //
 //	go run ./wasm/tools/mkstandalone \
 //	  -html wasm/viewer.html -wasm wasm/grib.wasm \
 //	  -glue "$(go env GOROOT)/lib/wasm/wasm_exec.js" \
+//	  -loader wasm/loader.js \
 //	  -out wasm/viewer.standalone.html
 //
 // 为什么要 gzip：wasm 里绝大部分是 WMO 码表字符串，压完只剩三分之一左右；
@@ -23,6 +24,7 @@ import (
 )
 
 const (
+	loaderTag  = `<script src="loader.js"></script>`
 	glueTag    = `<script src="wasm_exec.js"></script>`
 	payloadTag = `/* WBGRIB:PAYLOAD */`
 )
@@ -31,6 +33,7 @@ func main() {
 	html := flag.String("html", "wasm/viewer.html", "viewer 模板")
 	wasm := flag.String("wasm", "wasm/grib.wasm", "编译好的 wasm 模块")
 	glue := flag.String("glue", "", "wasm_exec.js 路径（必填，通常在 $(go env GOROOT)/lib/wasm/）")
+	loader := flag.String("loader", "wasm/loader.js", "loader.js 路径（通用 JS loader/SDK）")
 	out := flag.String("out", "wasm/viewer.standalone.html", "输出文件")
 	flag.Parse()
 
@@ -45,6 +48,10 @@ func main() {
 	glueJS, err := os.ReadFile(*glue)
 	if err != nil {
 		fatal("读胶水: %v", err)
+	}
+	loaderJS, err := os.ReadFile(*loader)
+	if err != nil {
+		fatal("读 loader: %v", err)
 	}
 	wasmBin, err := os.ReadFile(*wasm)
 	if err != nil {
@@ -64,17 +71,22 @@ func main() {
 	}
 	payload := base64.StdEncoding.EncodeToString(buf.Bytes())
 
-	// 胶水里出现 </script> 会提前结束脚本块（Go 的 wasm_exec.js 目前没有，
-	// 但以后加了也会被这里挡掉）。
+	// 脚本里出现 </script> 会提前结束脚本块（Go 的 wasm_exec.js 目前没有，
+	// 但以后加了、或 loader.js 注释里出现，都会被这里挡掉）。
 	safeGlue := strings.ReplaceAll(string(glueJS), "</script", `<\/script`)
+	safeLoader := strings.ReplaceAll(string(loaderJS), "</script", `<\/script`)
 
 	s := string(tpl)
+	if !strings.Contains(s, loaderTag) {
+		fatal("模板里找不到 %s", loaderTag)
+	}
 	if !strings.Contains(s, glueTag) {
 		fatal("模板里找不到 %s", glueTag)
 	}
 	if !strings.Contains(s, payloadTag) {
 		fatal("模板里找不到 %s", payloadTag)
 	}
+	s = strings.Replace(s, loaderTag, "<script>\n"+safeLoader+"\n</script>", 1)
 	s = strings.Replace(s, glueTag, "<script>\n"+safeGlue+"\n</script>", 1)
 	s = strings.Replace(s, payloadTag, `window.__WBGRIB_WASM_GZ__="`+payload+`";`, 1)
 

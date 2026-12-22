@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall/js"
 	"testing"
 )
@@ -60,6 +61,14 @@ func TestDecodeBytesFull(t *testing.T) {
 	}
 	if m.Product.TemplateName == "" {
 		t.Error("product.TemplateName 没查出来（模板 4.0）")
+	}
+	// shortName/paramId 走 paramdb 概念查询（与 ecCodes 同源）；样本是温度 t / 130。
+	if m.Product.ShortName != "t" || m.Product.ParamID != 130 {
+		t.Errorf("shortName/paramId = %q/%d，想要 t/130", m.Product.ShortName, m.Product.ParamID)
+	}
+	// 样本的层值缺失（0xFF/0xFFFFFFFF）：hasValue=false 且不给 levelValue。
+	if m.Product.Level1 == nil || m.Product.Level1.HasValue || m.Product.Level1.LevelValue != nil {
+		t.Errorf("level1 应为缺失层值: %+v", m.Product.Level1)
 	}
 	if m.DataRep == nil || m.DataRep.TemplateName == "" {
 		t.Errorf("dataRep.TemplateName 没查出来: %+v", m.DataRep)
@@ -249,6 +258,15 @@ func TestToJSShape(t *testing.T) {
 	if got := m.Get("product").Get("parameterName").String(); got != "0" {
 		t.Errorf("parameterName = %q", got)
 	}
+	if got := m.Get("product").Get("shortName").String(); got != "t" {
+		t.Errorf("shortName = %q，想要 t", got)
+	}
+	if got := m.Get("product").Get("paramId").Int(); got != 130 {
+		t.Errorf("paramId = %d，想要 130", got)
+	}
+	if !m.Get("product").Get("level1").Get("levelValue").IsUndefined() {
+		t.Error("hasValue=false 时 JSON 里不应出现 levelValue")
+	}
 	// 统计对象要能直接被前端读走
 	if got := m.Get("stats").Get("count").Int(); got != 9 {
 		t.Errorf("stats.count = %d", got)
@@ -294,5 +312,139 @@ func TestHandleOptions(t *testing.T) {
 func TestVersion(t *testing.T) {
 	if Version == "" {
 		t.Fatal("Version 为空")
+	}
+}
+
+// TestGoVersion 绑定层必须报告编译 wasm 的 Go 版本：JS loader 用它和
+// wasm_exec.js 做配套校验（见 loader.js 的 GO_VERSION_MISMATCH）。
+func TestGoVersion(t *testing.T) {
+	register(js.Global())
+	api := js.Global().Get("simpleGrib")
+	got := api.Call("goVersion").String()
+	if got == "" || got != runtime.Version() {
+		t.Fatalf("goVersion = %q，想要 %q", got, runtime.Version())
+	}
+}
+
+// TestLevelValueAndParamDB 覆盖有层值的等压面样本（500 hPa）与 GRIB1 的
+// shortName/paramId/levelValue：前端按参数名+层次分组直接用这些字段。
+func TestLevelValueAndParamDB(t *testing.T) {
+	read := func(parts ...string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(append([]string{".."}, parts...)...))
+		if err != nil {
+			t.Fatalf("读样本失败: %v", err)
+		}
+		return b
+	}
+
+	// GRIB2 等压面位势高度：gh / 156，100 层 50000 Pa。
+	g2 := read("testdata", "gribw-xcheck", "complex_52_gh500_real.grib2")
+	res := decodeBytes(g2, Options{Values: false, Points: false})
+	if !res.OK || len(res.Messages) == 0 || res.Messages[0].Product == nil {
+		t.Fatalf("解码失败: %+v", res.Errors)
+	}
+	p := res.Messages[0].Product
+	if p.ShortName != "gh" || p.ParamID != 156 {
+		t.Errorf("GRIB2 shortName/paramId = %q/%d，想要 gh/156", p.ShortName, p.ParamID)
+	}
+	if p.Level1 == nil || !p.Level1.HasValue || p.Level1.LevelValue == nil || *p.Level1.LevelValue != 50000 {
+		t.Fatalf("level1 levelValue 不对: %+v", p.Level1)
+	}
+	if p.Level1.Scale != 50000 || p.Level1.Type != 100 {
+		t.Errorf("level1 = %+v，想要 type=100 scale=50000", p.Level1)
+	}
+	if p.Level2 == nil || p.Level2.HasValue || p.Level2.LevelValue != nil {
+		t.Errorf("level2 应为缺失层值: %+v", p.Level2)
+	}
+	obj := toJS(res)
+	lv := obj.Get("messages").Index(0).Get("product").Get("level1")
+	if got := lv.Get("levelValue").Float(); got != 50000 {
+		t.Errorf("JS levelValue = %v，想要 50000", got)
+	}
+	lv2 := obj.Get("messages").Index(0).Get("product").Get("level2")
+	if !lv2.Get("levelValue").IsUndefined() {
+		t.Error("level2 缺失层值时 JSON 里不应出现 levelValue")
+	}
+
+	// GRIB1：层值 0 是合法值，必须出现在 JSON 里（不能被 omitempty 吃掉）。
+	g1 := read("testdata", "step-range", "g1_ecmwf_3h.grib1")
+	res1 := decodeBytes(g1, Options{Values: false, Points: false})
+	if !res1.OK || len(res1.Messages) == 0 || res1.Messages[0].Product == nil {
+		t.Fatalf("GRIB1 解码失败: %+v", res1.Errors)
+	}
+	p1 := res1.Messages[0].Product
+	if p1.ShortName != "tpara" || p1.ParamID != 173228 {
+		t.Errorf("GRIB1 shortName/paramId = %q/%d，想要 tpara/173228", p1.ShortName, p1.ParamID)
+	}
+	if p1.Level1 == nil || !p1.Level1.HasValue || p1.Level1.LevelValue == nil || *p1.Level1.LevelValue != 0 {
+		t.Fatalf("GRIB1 level1 levelValue 不对: %+v", p1.Level1)
+	}
+	obj1 := toJS(res1)
+	lv1 := obj1.Get("messages").Index(0).Get("product").Get("level1")
+	if lv1.Get("levelValue").IsUndefined() || lv1.Get("levelValue").Float() != 0 {
+		t.Errorf("GRIB1 JS levelValue = %v，想要 0（且必须存在）", lv1.Get("levelValue"))
+	}
+}
+
+// TestGRIB1StatsAndTypedArray covers the GRIB1 values path: statistics merged
+// into the unpack loop must match a separate pass over Values64, and the
+// Float64Array bridge must copy the exact bit patterns into JS.
+func TestGRIB1StatsAndTypedArray(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "testdata", "step-range", "g1_ecmwf_3h.grib1"))
+	if err != nil {
+		t.Fatalf("读样本失败: %v", err)
+	}
+	res := decodeBytes(raw, Options{Values: true, Points: false})
+	if !res.OK || len(res.Messages) != 1 {
+		t.Fatalf("解码失败: %+v", res.Errors)
+	}
+	m := res.Messages[0]
+	if len(m.Errors) != 0 {
+		t.Fatalf("单条消息报错: %v", m.Errors)
+	}
+	if len(m.Values64) != 40913 {
+		t.Fatalf("values 长度 = %d，想要 40913", len(m.Values64))
+	}
+
+	// 独立扫描一遍 Values64，逐位比对 stats。
+	want := stats{Count: len(m.Values64), Min: math.Inf(1), Max: math.Inf(-1)}
+	var sum float64
+	var n int
+	for _, x := range m.Values64 {
+		if math.IsNaN(x) {
+			want.NaNCount++
+			continue
+		}
+		if x < want.Min {
+			want.Min = x
+		}
+		if x > want.Max {
+			want.Max = x
+		}
+		sum += x
+		n++
+	}
+	want.Mean = sum / float64(n)
+	if m.Stats == nil {
+		t.Fatal("stats 缺失")
+	}
+	if *m.Stats != want {
+		t.Fatalf("stats = %+v，独立扫描 = %+v", *m.Stats, want)
+	}
+
+	obj := toJS(res)
+	vals := obj.Get("messages").Index(0).Get("values")
+	if !vals.InstanceOf(js.Global().Get("Float64Array")) {
+		t.Fatal("values 不是 Float64Array")
+	}
+	if vals.Length() != len(m.Values64) {
+		t.Fatalf("JS values 长度 = %d，想要 %d", vals.Length(), len(m.Values64))
+	}
+	if got, want := vals.Index(0).Float(), m.Values64[0]; got != want {
+		t.Errorf("JS values[0] = %v，Go 侧 %v", got, want)
+	}
+	if got, want := vals.Index(len(m.Values64)-1).Float(), m.Values64[len(m.Values64)-1]; got != want {
+		t.Errorf("JS 末值 = %v，Go 侧 %v", got, want)
 	}
 }

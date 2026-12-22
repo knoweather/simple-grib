@@ -200,12 +200,12 @@ img, _ := m.WebPImage() // 解码后的 image.Image（动画取首帧）
 入口在 [`wasm/`](wasm/README.md)。
 
 ```sh
-GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -o wasm/grib.wasm ./wasm
+GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o wasm/grib.wasm ./wasm
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" wasm/ # 胶水必须与 Go 版本配套
 cd wasm && python3 -m http.server 8000 # 浏览器开 http://localhost:8000/viewer.html
 ```
 
-想省掉起服务器这一步，就打个单文件版（内联胶水 + gzip 后的 wasm ≈ 1.9 MB，双击即用）：
+想省掉起服务器这一步，就打个单文件版（内联 loader/胶水 + gzip 后的 wasm ≈ 3.5 MB，双击即用）：
 
 ```sh
 go run ./wasm/tools/mkstandalone -html wasm/viewer.html -wasm wasm/grib.wasm \
@@ -213,12 +213,18 @@ go run ./wasm/tools/mkstandalone -html wasm/viewer.html -wasm wasm/grib.wasm \
 ```
 
 ```js
-const res = simpleGrib.decode(new Uint8Array(await file.arrayBuffer()),
- { values: true, points: true, perPoint: true });
+// 通用 loader/SDK（wasm/loader.js）：加载 wasm、校验 wasm_exec.js 配套、结果 Promise/TypedArray 化
+const sdk = await SimpleGribLoader.load({ wasm: "grib.wasm", glue: "wasm_exec.js" });
+const res = await sdk.decode(file, { values: true, points: true, perPoint: true });
 res.messages[0].product.parameterName; // "Temperature"
+res.messages[0].product.shortName; // "t"（ecCodes 概念查询）；paramId = 130
+res.messages[0].product.level1; // { type, typeName, levelValue, scale, hasValue }
 res.messages[0].values; // Float32Array
 res.messages[0].grid.lats; // Float64Array（perPoint 时与 values 同序）
 ```
+
+底层同步 API `simpleGrib.decode` / `simpleGrib.metadata` / `simpleGrib.goVersion` 仍可直接用；
+loader 的选项、配套校验与错误码见 [`wasm/README.md`](wasm/README.md)。
 
 `wasm/viewer.html` 是个现成的单文件查看器：**拖入 `.grib2` 就出结果** —— 消息列表、identification/product/grid 元数据（码表名由 Go 侧查好）、数值场渲染（规则网格画栅格、投影网格自动改画散点，含悬停读数）、前 200 行数值表，还能导出 CSV / PNG / 元数据 JSON。
 
