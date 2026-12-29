@@ -67,6 +67,12 @@ func EncodeSimple(values []float32, p SimpleParams) (sec5, payload []byte, err e
 
 	tenD := math.Pow(10, float64(p.D))
 	twoMinusE := math.Pow(2, -float64(p.E))
+	twoE := math.Pow(2, float64(p.E))
+	tenMinusD := math.Pow(10, float64(-p.D))
+	zeroVal := simpleZeroValue(p, twoE, tenMinusD)
+	// 解码器比例因子溢出或下溢为 0 时，raw 非 0 的值无法可靠反算（通常 0*Inf = NaN）；
+	// 只允许 v == zeroVal 的 raw=0 常数情况通过。
+	scalesUsable := twoE > 0 && !math.IsInf(twoE, 0) && tenMinusD > 0 && !math.IsInf(tenMinusD, 0)
 
 	if p.Bits == 0 {
 		// 常数场：解码端对每个值都产出 (0×2^E + R)×10^(−D)，
@@ -89,17 +95,16 @@ func EncodeSimple(values []float32, p SimpleParams) (sec5, payload []byte, err e
 			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 				return nil, nil, fmt.Errorf("gribw: simple packing: value[%d]=%v not finite (use IEEE template 5.4 for NaN/Inf)", i, v)
 			}
-			// 精确零捷径：v == R 时无论缩放因子取何值，raw 恒为 0。若改为
-			// 计算 (v·10^D − R)×2^(−E)，一旦 |E| 或 |D| 超过约 1023（pow
-			// 溢出）就会得到 0×Inf = NaN，导致整场被误判失败。
-			// Exact-zero shortcut: when v == R the raw is exactly 0 for any
-			// scale factor. Computing (v·10^D − R)×2^(−E) instead yields
-			// 0×Inf = NaN once |E| or |D| exceeds ~1023 (pow overflows),
-			// which would spuriously fail the field.
+			// raw=0 解码出的值是 (0×2^E + R)×10^(−D)，不是 R（D≠0 时两者不同）。
+			// 只有 v 恰好等于该值时才走 raw=0 捷径；这同时避开了逆公式在
+			// 极端 E/D 下 0×Inf = NaN 的问题。
 			var rawF float64
-			if v == p.R {
+			if v == zeroVal {
 				rawF = 0
 			} else {
+				if !scalesUsable {
+					return nil, nil, fmt.Errorf("gribw: simple packing: value[%d]=%v cannot be represented with E=%d D=%d (scale factors overflow/underflow)", i, v, p.E, p.D)
+				}
 				rawF = (float64(v)*tenD - float64(p.R)) * twoMinusE
 				if math.IsNaN(rawF) || math.IsInf(rawF, 0) {
 					return nil, nil, fmt.Errorf("gribw: simple packing: value[%d]=%v overflows the packing arithmetic with E=%d D=%d", i, v, p.E, p.D)
@@ -159,4 +164,20 @@ func EncodeSimple(values []float32, p SimpleParams) (sec5, payload []byte, err e
 		return nil, nil, err
 	}
 	return sec5, payload, nil
+}
+
+// simpleZeroValue 按读取端 pack/simple.go scaleSimple 在 raw=0 时的运算顺序
+// 计算解码值，保证与解码结果逐位一致。
+func simpleZeroValue(p SimpleParams, twoE, tenMinusD float64) float32 {
+	fR := float64(p.R)
+	switch {
+	case p.E == 0 && p.D == 0:
+		return float32(0 + fR)
+	case p.E == 0:
+		return float32((0 + fR) * tenMinusD)
+	case p.D == 0:
+		return float32(0*twoE + fR)
+	default:
+		return float32((0*twoE + fR) * tenMinusD)
+	}
 }

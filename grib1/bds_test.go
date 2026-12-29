@@ -1,6 +1,8 @@
 package grib1
 
 import (
+	"context"
+	"errors"
 	"math"
 	"math/rand"
 	"os"
@@ -229,5 +231,41 @@ func TestRealFileStats(t *testing.T) {
 	}
 	if ws := scanStats(vals); !sameStats(st, ws) {
 		t.Fatalf("stats = %+v, want %+v", st, ws)
+	}
+}
+
+// TestUnpackContextChunkBoundaries verifies the chunked context loop produces
+// bit-identical values and stats to unpack (sliding-window state spans chunks).
+func TestUnpackContextChunkBoundaries(t *testing.T) {
+	const n = 100000
+	for _, bits := range []int{0, 8, 12, 16, 32} {
+		payload := make([]byte, (n*bits+7)/8)
+		for i := range payload {
+			payload[i] = byte((i*29 + 7) & 0xff)
+		}
+		d := &Data{BinaryScale: -2, Reference: 1.5, BitsPerValue: bits, Payload: payload}
+		want, wst, err := d.unpack(n, 1)
+		if err != nil {
+			t.Fatalf("unpack bits=%d: %v", bits, err)
+		}
+		got, gst, err := d.unpackContext(context.Background(), n, 1)
+		if err != nil {
+			t.Fatalf("unpackContext bits=%d: %v", bits, err)
+		}
+		if !sameStats(gst, wst) {
+			t.Fatalf("bits=%d stats differ: %+v vs %+v", bits, gst, wst)
+		}
+		for i := range want {
+			if !sameFloat(got[i], want[i]) {
+				t.Fatalf("bits=%d value[%d] differs", bits, i)
+			}
+		}
+	}
+
+	d := &Data{BinaryScale: -2, Reference: 1.5, BitsPerValue: 12, Payload: make([]byte, (n*12+7)/8)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := d.unpackContext(ctx, n, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled unpackContext err = %v, want context.Canceled", err)
 	}
 }

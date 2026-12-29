@@ -41,6 +41,10 @@ type pngUnpacker struct{}
 func (pngUnpacker) Name() string { return "PNG (5.41)" }
 
 func (pngUnpacker) Unpack(ctx *Context) ([]float32, error) {
+	// stdlib png.Decode runs as one payload block; context is checked around it.
+	if err := contextErr(ctx.Context); err != nil {
+		return nil, err
+	}
 	if ctx.Fields == nil || ctx.Fields.Len() < 5 {
 		return nil, fmt.Errorf("pack: template %d: section 5 fields missing or truncated (walk len %d)", TemplatePNG, walkLen(ctx.Fields))
 	}
@@ -91,12 +95,15 @@ func (pngUnpacker) Unpack(ctx *Context) ([]float32, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pack: template %d: decoding PNG: %w", TemplatePNG, err)
 	}
+	if err := contextErr(ctx.Context); err != nil {
+		return nil, err
+	}
 	samples, err := pngSamples(img, depth, ctx.NumValues)
 	if err != nil {
 		return nil, fmt.Errorf("pack: template %d: %w", TemplatePNG, err)
 	}
 	packed := packSamples(samples, int(p.Bits))
-	return simpleDecode(p, packed, ctx.NumValues)
+	return simpleDecodeContext(ctx.Context, p, packed, ctx.NumValues)
 }
 
 // pngHeader reads the PNG signature and IHDR without decoding pixels. It

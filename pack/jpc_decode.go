@@ -11,6 +11,7 @@
 package pack
 
 import (
+	"context"
 	"fmt"
 	"math"
 )
@@ -70,7 +71,8 @@ type jpcTileDecoder struct {
 	w, h     int
 	data     []int32
 	levels   []*jpcLevel
-	pos      int // tile 数据中的读取位置
+	pos      int             // tile 数据中的读取位置
+	ctx      context.Context // 可选取消上下文；nil 视为 Background
 }
 
 func ceilDivPow2(x, n int) int  { return (x + (1 << n) - 1) >> n }
@@ -370,6 +372,9 @@ func (t *jpcTileDecoder) decodePackets() error {
 			continue // 空分辨率级：遍历不会产出包
 		}
 		for prcno := 0; prcno < lvl.numprcs; prcno++ {
+			if err := contextErr(t.ctx); err != nil {
+				return err
+			}
 			if t.pos >= len(t.img.tileData) {
 				return &ErrJPCMalformed{Reason: fmt.Sprintf("tile data exhausted at resolution level %d precinct %d", rlvlno, prcno)}
 			}
@@ -543,6 +548,10 @@ func (t *jpcTileDecoder) decodeCodeBlocks() error {
 // 解码器。
 func (t *jpcTileDecoder) decodePrecinctBlocks(band *jpcBand, prc *jpcPrc) error {
 	for _, cb := range prc.cblks {
+		// Tier-1 code-block decode is the smallest interruptible JPC unit.
+		if err := contextErr(t.ctx); err != nil {
+			return err
+		}
 		if len(cb.segs) == 0 {
 			continue
 		}
@@ -693,8 +702,19 @@ const (
 // jpcDecodeSamples 将 JPEG 2000 码流解码为按光栅顺序排列的分量样本，并施加
 // 无符号电平偏移（level shift）。
 func jpcDecodeSamples(data []byte) (samples []int32, w, h, prec int, err error) {
+	return jpcDecodeSamplesContext(context.Background(), data)
+}
+
+func jpcDecodeSamplesContext(ctx context.Context, data []byte) (samples []int32, w, h, prec int, err error) {
+	ctx = nonNilContext(ctx)
+	if err := contextErr(ctx); err != nil {
+		return nil, 0, 0, 0, err
+	}
 	img, err := parseJPC(data)
 	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	if err := contextErr(ctx); err != nil {
 		return nil, 0, 0, 0, err
 	}
 	// 唯一受支持的布局是覆盖整幅图像的单个 tile。
@@ -731,7 +751,7 @@ func jpcDecodeSamples(data []byte) (samples []int32, w, h, prec int, err error) 
 		return nil, 0, 0, 0, &ErrJPCMalformed{Reason: fmt.Sprintf("image %dx%d too large", w, h)}
 	}
 
-	t := &jpcTileDecoder{img: img, tx0: tx0, ty0: ty0, w: w, h: h, data: make([]int32, w*h)}
+	t := &jpcTileDecoder{img: img, tx0: tx0, ty0: ty0, w: w, h: h, data: make([]int32, w*h), ctx: ctx}
 	if err := t.buildGeometry(); err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -759,17 +779,29 @@ func jpcDecodeSamples(data []byte) (samples []int32, w, h, prec int, err error) 
 	}
 
 	prec = img.comps[0].prec
+	if err := contextErr(ctx); err != nil {
+		return nil, 0, 0, 0, err
+	}
 	if img.comps[0].sgnd == 0 {
 		shift := int32(1) << (prec - 1)
 		maxv := shift<<1 - 1
-		for i := range t.data {
-			v := t.data[i] + shift
-			if v < 0 {
-				v = 0
-			} else if v > maxv {
-				v = maxv
+		for base := 0; base < len(t.data); base += cancelChunk {
+			if err := contextErr(ctx); err != nil {
+				return nil, 0, 0, 0, err
 			}
-			t.data[i] = v
+			end := base + cancelChunk
+			if end > len(t.data) {
+				end = len(t.data)
+			}
+			for i := base; i < end; i++ {
+				v := t.data[i] + shift
+				if v < 0 {
+					v = 0
+				} else if v > maxv {
+					v = maxv
+				}
+				t.data[i] = v
+			}
 		}
 	}
 	return t.data, w, h, prec, nil
@@ -959,6 +991,9 @@ type jpcUnpacker struct{}
 func (jpcUnpacker) Name() string { return "JPEG 2000 code stream (5.40), 5/3 and 9/7 subset" }
 
 func (jpcUnpacker) Unpack(ctx *Context) ([]float32, error) {
+	if err := contextErr(ctx.Context); err != nil {
+		return nil, err
+	}
 	if ctx.Fields == nil || ctx.Fields.Len() < 7 {
 		return nil, fmt.Errorf("pack: template 5.40: section 5 fields missing or truncated (walk len %d)", walkLen(ctx.Fields))
 	}
@@ -989,10 +1024,10 @@ func (jpcUnpacker) Unpack(ctx *Context) ([]float32, error) {
 				Reason: fmt.Sprintf("bitsPerValue = 0 declares numberOfValues = %d, above the %d-sample resource limit", ctx.NumValues, jpcMaxSamples),
 			}
 		}
-		return jpcScaleValues(make([]int32, ctx.NumValues), E, D, R), nil
+		return jpcScaleValuesContext(ctx.Context, make([]int32, ctx.NumValues), E, D, R)
 	}
 
-	samples, w, h, prec, err := jpcDecodeSamples(ctx.Data)
+	samples, w, h, prec, err := jpcDecodeSamplesContext(ctx.Context, ctx.Data)
 	if err != nil {
 		return nil, err
 	}
@@ -1005,9 +1040,18 @@ func (jpcUnpacker) Unpack(ctx *Context) ([]float32, error) {
 		picked = samples
 	case w*h == ctx.GridPoints && ctx.Bitmap != nil:
 		picked = make([]int32, 0, ctx.NumValues)
-		for i := 0; i < ctx.GridPoints; i++ {
-			if ctx.Bitmap.Bit(i) {
-				picked = append(picked, samples[i])
+		for base := 0; base < ctx.GridPoints; base += cancelChunk {
+			if err := contextErr(ctx.Context); err != nil {
+				return nil, err
+			}
+			end := base + cancelChunk
+			if end > ctx.GridPoints {
+				end = ctx.GridPoints
+			}
+			for i := base; i < end; i++ {
+				if ctx.Bitmap.Bit(i) {
+					picked = append(picked, samples[i])
+				}
 			}
 		}
 		if len(picked) != ctx.NumValues {
@@ -1018,34 +1062,44 @@ func (jpcUnpacker) Unpack(ctx *Context) ([]float32, error) {
 			Reason: fmt.Sprintf("codestream (%d-bit component) holds %dx%d = %d samples, the grid expects %d (or %d with the bitmap)", prec, w, h, w*h, ctx.GridPoints, ctx.NumValues),
 		}
 	}
-	return jpcScaleValues(picked, E, D, R), nil
+	return jpcScaleValuesContext(ctx.Context, picked, E, D, R)
 }
 
 // jpcScaleValues 使用第 5 节的参考值 R、指数 E 与除数 D 将解码出的分量样本映射
 // 为 GRIB2 值。运算顺序与 simple-packing 解码器一致，从而两个模板对相同字段
 // 产出完全相同的结果。
-func jpcScaleValues(picked []int32, E, D int16, R float32) []float32 {
+func jpcScaleValuesContext(ctx context.Context, picked []int32, E, D int16, R float32) ([]float32, error) {
 	twoE := math.Pow(2, float64(E))
 	fR := float64(R)
 	tenMinusD := math.Pow(10, -float64(D))
 	eZero, dZero := E == 0, D == 0
 	out := make([]float32, len(picked))
-	for i, raw := range picked {
-		if raw >= 0 {
-			out[i] = scaleSimple(uint32(raw), twoE, fR, tenMinusD, eZero, dZero)
-			continue
+	for base := 0; base < len(picked); base += cancelChunk {
+		if err := contextErr(ctx); err != nil {
+			return nil, err
 		}
-		// 有符号分量可能产生负样本；此处沿用相同的公式与运算顺序。
-		switch {
-		case eZero && dZero:
-			out[i] = float32(float64(raw) + fR)
-		case eZero:
-			out[i] = float32((float64(raw) + fR) * tenMinusD)
-		case dZero:
-			out[i] = float32(float64(raw)*twoE + fR)
-		default:
-			out[i] = float32((float64(raw)*twoE + fR) * tenMinusD)
+		end := base + cancelChunk
+		if end > len(picked) {
+			end = len(picked)
+		}
+		for i := base; i < end; i++ {
+			raw := picked[i]
+			if raw >= 0 {
+				out[i] = scaleSimple(uint32(raw), twoE, fR, tenMinusD, eZero, dZero)
+				continue
+			}
+			// 有符号分量可能产生负样本；此处沿用相同的公式与运算顺序。
+			switch {
+			case eZero && dZero:
+				out[i] = float32(float64(raw) + fR)
+			case eZero:
+				out[i] = float32((float64(raw) + fR) * tenMinusD)
+			case dZero:
+				out[i] = float32(float64(raw)*twoE + fR)
+			default:
+				out[i] = float32((float64(raw)*twoE + fR) * tenMinusD)
+			}
 		}
 	}
-	return out
+	return out, nil
 }

@@ -25,6 +25,7 @@
 package pack
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/bits"
@@ -86,6 +87,13 @@ type ccsdsParams struct {
 // the expected count (numberOfValues): a legal stream yields exactly that
 // many, and any other outcome is a loud failure.
 func ccsdsDecode(p ccsdsParams, data []byte, wantSamples int) ([]uint32, error) {
+	return ccsdsDecodeContext(context.Background(), p, data, wantSamples)
+}
+
+func ccsdsDecodeContext(ctx context.Context, p ccsdsParams, data []byte, wantSamples int) ([]uint32, error) {
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
 	if p.BitsPerVal <= 0 || p.BitsPerVal > 32 {
 		return nil, fmt.Errorf("pack: template 5.42: bitsPerValue = %d out of range [1,32]", p.BitsPerVal)
 	}
@@ -142,6 +150,10 @@ func ccsdsDecode(p ccsdsParams, data []byte, wantSamples int) ([]uint32, error) 
 	// Iterative FSM driver (libaec aec_decode): run the current mode until it
 	// reports exit/error; mContinue hands control to that mode's successor.
 	for {
+		// One FSM iteration advances a mode/block, never a single sample.
+		if err := contextErr(ctx); err != nil {
+			return nil, err
+		}
 		if d.want > 0 && len(d.out) >= d.want {
 			// Output budget filled. This mirrors the reference implementation,
 			// not a silent truncation: eccodes calls aec_buffer_decode with
@@ -791,7 +803,7 @@ func (ccsdsUnpacker) Unpack(ctx *Context) ([]float32, error) {
 		return nil, err
 	}
 
-	samples, err := ccsdsDecode(ccsdsParams{
+	samples, err := ccsdsDecodeContext(ctx.Context, ccsdsParams{
 		Flags:      p.Flags,
 		BitsPerVal: int(p.BitsPerVal),
 		BlockSize:  int(p.BlockSize),
@@ -802,10 +814,20 @@ func (ccsdsUnpacker) Unpack(ctx *Context) ([]float32, error) {
 	}
 
 	out := make([]float32, len(samples))
-	for i, s := range samples {
-		// Samples are unsigned by construction (see the type comment); eccodes
-		// does the same arithmetic in float/double precision.
-		out[i] = float32((float64(s)*twoB + float64(p.R)) * tenMinusD)
+	for base := 0; base < len(samples); base += cancelChunk {
+		if err := contextErr(ctx.Context); err != nil {
+			return nil, err
+		}
+		end := base + cancelChunk
+		if end > len(samples) {
+			end = len(samples)
+		}
+		for i := base; i < end; i++ {
+			s := samples[i]
+			// Samples are unsigned by construction (see the type comment); eccodes
+			// does the same arithmetic in float/double precision.
+			out[i] = float32((float64(s)*twoB + float64(p.R)) * tenMinusD)
+		}
 	}
 	return out, nil
 }

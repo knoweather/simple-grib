@@ -1,6 +1,7 @@
 package pack
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -67,6 +68,12 @@ type Context struct {
 	Bitmap *octetio.Bits
 	// GridPoints：网格点总数（位图宽度基准）/ total number of grid points (bitmap width baseline)
 	GridPoints int
+	// Context：可选的取消上下文（nil 视为 context.Background()）。内置解码器在
+	// 块/组边界检查；外部通过 Register 注册的 Unpacker 可自行决定是否读取它。
+	// Context is an optional cancellation context (nil means context.Background()).
+	// Built-in decoders check it at block/group boundaries; custom unpackers may
+	// choose whether to read it.
+	Context context.Context
 }
 
 // registry 把数据表示模板号映射到解码器。内置条目在 init 中注册；
@@ -104,17 +111,28 @@ func Register(templateNumber int, u Unpacker) {
 }
 
 // Unpack 把 ctx 分派给 ctx.TemplateNumber 对应的已注册解码器。
-// 未知模板返回包裹了模板号的 ErrUnsupported。
+// 未知模板返回包裹了模板号的 ErrUnsupported。ctx.Context 非 nil 时在分派前
+// 及内置解码器的块边界参与取消检查。
 //
 // Unpack dispatches ctx to the registered decoder for ctx.TemplateNumber.
 // Unknown templates produce a wrapped ErrUnsupported carrying the template
 // number.
 func Unpack(ctx *Context) ([]float32, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("pack: nil unpack context")
+	}
+	if err := contextErr(ctx.Context); err != nil {
+		return nil, err
+	}
 	u, ok := registry[ctx.TemplateNumber]
 	if !ok {
 		return nil, fmt.Errorf("%w %d", ErrUnsupported, ctx.TemplateNumber)
 	}
-	return u.Unpack(ctx)
+	vals, err := u.Unpack(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return vals, nil
 }
 
 // simpleUnpacker 解码模板 5.0（网格点数据 - 简单打包）。R/E/D/bits/origType
@@ -139,7 +157,7 @@ func (simpleUnpacker) Unpack(ctx *Context) ([]float32, error) {
 	bits := uint8(ctx.Fields.At(3).U)               // 第 20 八位组 / octet 20
 	origType := uint8(ctx.Fields.At(4).U)           // 第 21 八位组（表 5.1）/ octet 21 (table 5.1)
 
-	return simpleDecode(SimplePacking{R: R, E: E, D: D, Bits: bits, OrigType: origType}, ctx.Data, ctx.NumValues)
+	return simpleDecodeContext(ctx.Context, SimplePacking{R: R, E: E, D: D, Bits: bits, OrigType: origType}, ctx.Data, ctx.NumValues)
 }
 
 // smInt16 解码 GRIB2 符号幅值 int16（bit 15 = 符号，低 15 位 = 幅值；
@@ -172,7 +190,7 @@ func (ieeeUnpacker) Unpack(ctx *Context) ([]float32, error) {
 		return nil, fmt.Errorf("pack: template 5.4: section 5 fields missing or truncated (walk len %d)", walkLen(ctx.Fields))
 	}
 	precision := uint8(ctx.Fields.At(0).U) // 第 12 八位组（表 5.7）/ octet 12 (table 5.7)
-	return ieeeDecode(IEEE{Precision: precision}, ctx.Data, ctx.NumValues)
+	return ieeeDecodeContext(ctx.Context, IEEE{Precision: precision}, ctx.Data, ctx.NumValues)
 }
 
 // placeholderUnpacker 代表需要外部库的编解码器：模板被识别，但没有内置

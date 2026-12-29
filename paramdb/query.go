@@ -35,12 +35,13 @@ import (
 //	       indicatorOfTypeOfLevel, level（层值缺失时为 Missing）、
 //	       timeRangeIndicator；层对类型另给 topLevel/bottomLevel
 //
-// 暂不提供：mars 命名空间键（marsClass/marsType/marsStream）、卫星板键、
-// 参考期模板键、timing 键（lengthOfTimeRange/indicatorOfUnitForTimeRange）。
-// ecCodes 对不带 marsClass 的消息
-// 同样不加载 era/cerise/era6/nextgems 目录，故这些目录不接入本库与 ecCodes
-// 行为一致；marsClass 只存在于真实 ECMWF MARS 归档消息（grib2/local.98.def
-// 的 2 字节 codetable），需 ECMWF 专有样本方能验证。
+// MARS 标签键（marsClass/marsType/marsStream、class/type/stream 缩写、
+// experimentVersionNumber）在消息带有相应本地定义标签时由 mars.go 填入，
+// 使 era/cerise/era6/nextgems 等按 marsClass 圈定的目录能够参与匹配；
+// 不带标签的消息不提供这些键（与 ecCodes 一致）。
+//
+// 暂不提供：卫星平台键、参考期模板键、timing 键
+// （lengthOfTimeRange/indicatorOfUnitForTimeRange）。
 //
 // 键名注意：ecCodes 的概念条件写 localTablesVersion（见 grib2/section.1.def
 // 的 `codetable[1] localTablesVersion`），不是 localTablesVersionNumber。

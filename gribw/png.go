@@ -48,16 +48,24 @@ func EncodePNG(values []float32, p SimpleParams) (sec5, payload []byte, err erro
 
 	tenD := math.Pow(10, float64(p.D))
 	twoMinusE := math.Pow(2, -float64(p.E))
+	twoE := math.Pow(2, float64(p.E))
+	tenMinusD := math.Pow(10, float64(-p.D))
+	zeroVal := simpleZeroValue(p, twoE, tenMinusD)
+	scalesUsable := twoE > 0 && !math.IsInf(twoE, 0) && tenMinusD > 0 && !math.IsInf(tenMinusD, 0)
 	maxRaw := uint64(1) << uint(p.Bits)
 	samples := make([]uint32, len(values))
 	for i, v := range values {
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 			return nil, nil, fmt.Errorf("gribw: PNG packing: value[%d]=%v not finite", i, v)
 		}
+		// Same raw=0 rule as EncodeSimple: v must equal the decoded raw=0 value.
 		var rawF float64
-		if v == p.R {
+		if v == zeroVal {
 			rawF = 0
 		} else {
+			if !scalesUsable {
+				return nil, nil, fmt.Errorf("gribw: PNG packing: value[%d]=%v cannot be represented with E=%d D=%d (scale factors overflow/underflow)", i, v, p.E, p.D)
+			}
 			rawF = (float64(v)*tenD - float64(p.R)) * twoMinusE
 			if math.IsNaN(rawF) || math.IsInf(rawF, 0) {
 				return nil, nil, fmt.Errorf("gribw: PNG packing: value[%d]=%v overflows the packing arithmetic with E=%d D=%d", i, v, p.E, p.D)

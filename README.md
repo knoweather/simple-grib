@@ -168,6 +168,20 @@ func main() {
 }
 ```
 
+### Context cancellation during decoding
+
+`Message.ValuesContext(ctx)` and `Message.Values64Context(ctx)` mirror `Values()` and
+`Values64()` with cooperative cancellation (GRIB1 dispatched through the same context path).
+`ctx == nil` behaves as `context.Background()`; the legacy methods delegate to it unchanged.
+
+- Cancellation and deadline errors wrap `ctx.Err()` (`errors.Is(err, context.Canceled)` /
+  `context.DeadlineExceeded` work), and canceled calls return `nil` values, never partial slices.
+- Checkpoints run between parsing steps and at value-chunk / group / precinct / code-block
+  boundaries — never per value. A single compressed block (e.g. one JPEG 2000 tier-1 code block,
+  one CCSDS mode dispatch, or one stdlib PNG decode call) finishes before cancellation is observed.
+- Decoding runs on the calling goroutine and spawns no workers. Unpackers you install via
+  `pack.Register` only honor cancellation if they read `pack.Context.Context`.
+
 ### Writing: simple packing round trip
 
 ```go

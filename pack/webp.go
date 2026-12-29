@@ -86,5 +86,8 @@ type webpImageUnpacker struct{}
 func (webpImageUnpacker) Name() string { return "WebP image (5.49152)" }
 
 func (webpImageUnpacker) Unpack(ctx *Context) ([]float32, error) {
+	if err := contextErr(ctx.Context); err != nil {
+		return nil, err
+	}
 	return nil, &ErrNotNumeric{Template: ctx.TemplateNumber, Format: "WebP image"}
 }

@@ -149,6 +149,15 @@ func main() {
 }
 ```
 
+### 解码支持 context 取消
+
+`Message.ValuesContext(ctx)` 与 `Message.Values64Context(ctx)` 与 `Values()` / `Values64()`
+一一对应（GRIB1 走同一条 context 分派路径）；`ctx == nil` 按 `context.Background()` 处理，旧接口签名与行为不变。
+
+- 取消/超时错误用 `%w` 包裹 `ctx.Err()`，`errors.Is` 可直接判断 `context.Canceled` / `context.DeadlineExceeded`；取消时不返回半成品切片。
+- 检查点设在解析步骤之间以及值块 / 分组 / precinct / code-block 边界（不逐值轮询）。单个压缩块（如一个 JPC tier-1 code-block、一次 CCSDS 模式步进、一次标准库 PNG 解码调用）执行完后再观察取消。
+- 解码在调用方 goroutine 上同步执行，不派生后台 worker。自行通过 `pack.Register` 注册的解码器如需响应取消，需自行读取 `pack.Context.Context`。
+
 ### 写：simple packing round-trip
 
 ```go

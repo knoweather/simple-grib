@@ -1,6 +1,7 @@
 package grib1
 
 import (
+	"context"
 	"fmt"
 	"math"
 )
@@ -20,7 +21,7 @@ type Data struct {
 	Reference         float64 // octets 7-10: reference value R (IBM float32)
 	BitsPerValue      int     // octet 11
 	Payload           []byte  // coded data starting at octet 12
-	EncodedUnusedBits int     // unused bits declared in octet 4's low nibble (diagnostic: the recomputed count is authoritative)
+	EncodedUnusedBits int     // unused trailing bits declared in octet 4's low nibble (used to compute the coded value count)
 	PackingName       string  // human-readable packing name (only grid_simple is implemented)
 }
 
@@ -28,11 +29,11 @@ type Data struct {
 // grid point count and bitmap, see unpack.
 //
 // Octet 4: per the WMO spec the high nibble holds the table 11 flags and the low
-// nibble the number of unused bits at the end of the section. Some GRIBEX-era
-// encoders write the two nibbles swapped, so like ecCodes this package does not
-// trust the declared nibble: the pad-bit count is recomputed as
-// payload length × 8 − values × bitsPerValue, and the declared value is kept only
-// as a diagnostic field.
+// nibble the declared number of unused trailing bits. Only simple packing is
+// supported, so a non-zero high nibble is rejected (no nibble-swap retry). The
+// declared unused-bit count is used directly in numCodedValues; an inconsistent
+// declaration either fails the divisibility check there or disagrees with the
+// grid/bitmap value count in Values64.
 func parseBDS(sec Section) (*Data, error) {
 	r := reader{sec.Data}
 	if sec.Length < minBDSLen {
@@ -115,6 +116,13 @@ func describeDataFlags(flags uint8) string {
 // fixed by the grid or bitmap; -1 signals "count determined externally".
 func (d *Data) numCodedValues() (int, error) {
 	if d.BitsPerValue == 0 {
+		// Constant field: no data bits. At most one pad byte is allowed (the
+		// even-length padding of the 11-byte BDS header); encoders vary on
+		// whether EncodedUnusedBits counts that pad or leaves it 0.
+		if len(d.Payload) > 1 {
+			return 0, fmt.Errorf("grib1: section 4: bitsPerValue 0 (constant field) must not carry %d payload bytes (at most one pad byte expected)",
+				len(d.Payload))
+		}
 		return -1, nil
 	}
 	bits := len(d.Payload)*8 - d.EncodedUnusedBits
@@ -197,15 +205,39 @@ func (a *statAcc) stats() Stats {
 // per-value error path. Widths 8/16/32 read whole bytes; every other width uses
 // a 64-bit sliding window (one shift and mask per value). The arithmetic
 // expression and its evaluation order are unchanged from the per-bit decoder.
+const bdsCancelChunk = 32768
+
 func (d *Data) unpack(n int, decimalScale int) ([]float64, Stats, error) {
+	return d.unpackContext(context.Background(), n, decimalScale)
+}
+
+// unpackContext is unpack with cancellation checks at value-chunk boundaries.
+// Values and Stats accumulation keep the exact per-element order of unpack, so
+// uncanceled results are bit-identical.
+func (d *Data) unpackContext(gctx context.Context, n int, decimalScale int) ([]float64, Stats, error) {
+	if gctx == nil {
+		gctx = context.Background()
+	}
+	if err := gctx.Err(); err != nil {
+		return nil, Stats{}, fmt.Errorf("grib1: section 4: %w", err)
+	}
 	out := make([]float64, n)
 	acc := newStatAcc()
 	if d.BitsPerValue == 0 {
 		// constant field: no X values, every point equals R·10^(−D).
 		v := d.Reference * math.Pow(10, float64(-decimalScale))
-		for i := range out {
-			out[i] = v
-			acc.add(v)
+		for base := 0; base < n; base += bdsCancelChunk {
+			if err := gctx.Err(); err != nil {
+				return nil, Stats{}, fmt.Errorf("grib1: section 4: %w", err)
+			}
+			end := base + bdsCancelChunk
+			if end > n {
+				end = n
+			}
+			for i := base; i < end; i++ {
+				out[i] = v
+				acc.add(v)
+			}
 		}
 		return out, acc.stats(), nil
 	}
@@ -225,51 +257,58 @@ func (d *Data) unpack(n int, decimalScale int) ([]float64, Stats, error) {
 	decScale := math.Pow(10, float64(-decimalScale))
 	ref := d.Reference
 
-	switch W {
-	case 8:
-		for i := 0; i < n; i++ {
-			v := (ref + float64(payload[i])*binScale) * decScale
-			out[i] = v
-			acc.add(v)
+	// Sliding-window state for widths not divisible by 8 (invariant documented
+	// in unpack's original wide loop: nbits stays below W+8 <= 40).
+	var win uint64
+	nbits, pos := 0, 0
+	mask := uint64(1)<<uint(W) - 1
+
+	for base := 0; base < n; base += bdsCancelChunk {
+		if err := gctx.Err(); err != nil {
+			return nil, Stats{}, fmt.Errorf("grib1: section 4: %w", err)
 		}
-	case 16:
-		j := 0
-		for i := 0; i < n; i++ {
-			x := uint32(payload[j])<<8 | uint32(payload[j+1])
-			j += 2
-			v := (ref + float64(x)*binScale) * decScale
-			out[i] = v
-			acc.add(v)
+		end := base + bdsCancelChunk
+		if end > n {
+			end = n
 		}
-	case 32:
-		j := 0
-		for i := 0; i < n; i++ {
-			x := uint32(payload[j])<<24 | uint32(payload[j+1])<<16 | uint32(payload[j+2])<<8 | uint32(payload[j+3])
-			j += 4
-			v := (ref + float64(x)*binScale) * decScale
-			out[i] = v
-			acc.add(v)
-		}
-	default:
-		// Sliding window: at the start of each iteration the unread stream bits
-		// occupy win[0, nbits) with the oldest bit at nbits-1; refilling adds
-		// 8 fresh bits at the bottom. nbits stays in [0, W+7] (W <= 32), so no
-		// valid bit is shifted out of the 64-bit register.
-		var win uint64
-		nbits := 0
-		pos := 0
-		mask := uint64(1)<<uint(W) - 1
-		for i := 0; i < n; i++ {
-			for nbits < W {
-				win = win<<8 | uint64(payload[pos])
-				pos++
-				nbits += 8
+		switch W {
+		case 8:
+			for i := base; i < end; i++ {
+				v := (ref + float64(payload[i])*binScale) * decScale
+				out[i] = v
+				acc.add(v)
 			}
-			x := uint32((win >> uint(nbits-W)) & mask)
-			nbits -= W
-			v := (ref + float64(x)*binScale) * decScale
-			out[i] = v
-			acc.add(v)
+		case 16:
+			j := base * 2
+			for i := base; i < end; i++ {
+				x := uint32(payload[j])<<8 | uint32(payload[j+1])
+				j += 2
+				v := (ref + float64(x)*binScale) * decScale
+				out[i] = v
+				acc.add(v)
+			}
+		case 32:
+			j := base * 4
+			for i := base; i < end; i++ {
+				x := uint32(payload[j])<<24 | uint32(payload[j+1])<<16 | uint32(payload[j+2])<<8 | uint32(payload[j+3])
+				j += 4
+				v := (ref + float64(x)*binScale) * decScale
+				out[i] = v
+				acc.add(v)
+			}
+		default:
+			for i := base; i < end; i++ {
+				for nbits < W && pos < len(payload) {
+					win = win<<8 | uint64(payload[pos])
+					pos++
+					nbits += 8
+				}
+				x := uint32((win >> uint(nbits-W)) & mask)
+				nbits -= W
+				v := (ref + float64(x)*binScale) * decScale
+				out[i] = v
+				acc.add(v)
+			}
 		}
 	}
 	return out, acc.stats(), nil

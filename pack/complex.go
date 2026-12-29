@@ -13,6 +13,7 @@
 package pack
 
 import (
+	"context"
 	"fmt"
 	"math"
 
@@ -83,6 +84,13 @@ type ComplexPacking struct {
 // 2·v(j-1) − v(j-2); order 1 — v0 = extras[0], vj = coded_j + bias + v(j-1).
 // Final step: value = (raw × 2^B + R) × 10^(−D).
 func complexDecode(tmpl int, p ComplexPacking, data []byte, numValues int) ([]float32, error) {
+	return complexDecodeContext(context.Background(), tmpl, p, data, numValues)
+}
+
+func complexDecodeContext(ctx context.Context, tmpl int, p ComplexPacking, data []byte, numValues int) ([]float32, error) {
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
 	if p.NumGroups == 0 {
 		// eccodes ECC-2095 treats NG==0 as a constant field, but its return
 		// path skips the (×2^B+R)×10^(−D) scaling — an uncalibrated edge
@@ -161,6 +169,11 @@ func complexDecode(tmpl int, p ComplexPacking, data []byte, numValues int) ([]fl
 	// values sequentially.
 	coded := make([]int64, 0, numValues)
 	for i := 0; i < ng; i++ {
+		if i&63 == 0 {
+			if err := contextErr(ctx); err != nil {
+				return nil, err
+			}
+		}
 		refI, err := brRef.ReadU(int(p.BitsPerVal))
 		if err != nil {
 			return nil, fmt.Errorf("pack: template %d: group %d reference: %w", tmpl, i, err)
@@ -210,24 +223,52 @@ func complexDecode(tmpl int, p ComplexPacking, data []byte, numValues int) ([]fl
 	case 2:
 		penultimate, last := extras[0], extras[1]
 		raw[0], raw[1] = penultimate, last
-		for j := 2; j < len(raw); j++ {
-			raw[j] = raw[j] + bias + last + last - penultimate
-			penultimate, last = last, raw[j]
+		for base := 2; base < len(raw); base += cancelChunk {
+			if err := contextErr(ctx); err != nil {
+				return nil, err
+			}
+			end := base + cancelChunk
+			if end > len(raw) {
+				end = len(raw)
+			}
+			for j := base; j < end; j++ {
+				raw[j] = raw[j] + bias + last + last - penultimate
+				penultimate, last = last, raw[j]
+			}
 		}
 	case 1:
 		last := extras[0]
 		raw[0] = last
-		for j := 1; j < len(raw); j++ {
-			raw[j] = raw[j] + bias + last
-			last = raw[j]
+		for base := 1; base < len(raw); base += cancelChunk {
+			if err := contextErr(ctx); err != nil {
+				return nil, err
+			}
+			end := base + cancelChunk
+			if end > len(raw) {
+				end = len(raw)
+			}
+			for j := base; j < end; j++ {
+				raw[j] = raw[j] + bias + last
+				last = raw[j]
+			}
 		}
 	}
 
 	twoB := math.Pow(2, float64(p.B))
 	tenMinusD := math.Pow(10, -float64(p.D))
 	out := make([]float32, numValues)
-	for i, r := range raw {
-		out[i] = float32((float64(r)*twoB + float64(p.R)) * tenMinusD)
+	for base := 0; base < numValues; base += cancelChunk {
+		if err := contextErr(ctx); err != nil {
+			return nil, err
+		}
+		end := base + cancelChunk
+		if end > numValues {
+			end = numValues
+		}
+		for i := base; i < end; i++ {
+			r := raw[i]
+			out[i] = float32((float64(r)*twoB + float64(p.R)) * tenMinusD)
+		}
 	}
 	return out, nil
 }
@@ -267,7 +308,7 @@ func (complexUnpacker) Unpack(ctx *Context) ([]float32, error) {
 		OrderSpatialDiff: uint8(f.At(16).U),
 		OctetsExtraDesc:  uint8(f.At(17).U),
 	}
-	return complexDecode(TemplateComplex, p, ctx.Data, ctx.NumValues)
+	return complexDecodeContext(ctx.Context, TemplateComplex, p, ctx.Data, ctx.NumValues)
 }
 
 // complexPlainUnpacker decodes template 5.2 from the section 5 Walk (field
@@ -308,5 +349,5 @@ func (complexPlainUnpacker) Unpack(ctx *Context) ([]float32, error) {
 		// OrderSpatialDiff / OctetsExtraDesc stay 0: template 5.2 has no such
 		// fields (see the type comment) — and eccodes injects the same constants.
 	}
-	return complexDecode(TemplateComplexPlain, p, ctx.Data, ctx.NumValues)
+	return complexDecodeContext(ctx.Context, TemplateComplexPlain, p, ctx.Data, ctx.NumValues)
 }

@@ -1,6 +1,7 @@
 package pack
 
 import (
+	"context"
 	"fmt"
 	"math"
 
@@ -29,6 +30,13 @@ type IEEE struct {
 // required to be exactly numValues×4. Precisions 2/3 (64/128-bit) are
 // rejected with ErrUnsupportedValue.
 func ieeeDecode(p IEEE, data []byte, numValues int) ([]float32, error) {
+	return ieeeDecodeContext(context.Background(), p, data, numValues)
+}
+
+func ieeeDecodeContext(ctx context.Context, p IEEE, data []byte, numValues int) ([]float32, error) {
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
 	if p.Precision != 1 {
 		return nil, &ErrUnsupportedValue{Template: TemplateIEEE, Field: "precision", Value: int64(p.Precision)}
 	}
@@ -37,13 +45,21 @@ func ieeeDecode(p IEEE, data []byte, numValues int) ([]float32, error) {
 	}
 	out := make([]float32, numValues)
 	r := octetio.New(data)
-	for i := 0; i < numValues; i++ {
-		u, err := r.U32(i * 4) // cannot fail: the length was validated above
-		// 不会失败：长度已在上面校验过 / cannot fail: the length was validated above
-		if err != nil {
+	for base := 0; base < numValues; base += cancelChunk {
+		if err := contextErr(ctx); err != nil {
 			return nil, err
 		}
-		out[i] = math.Float32frombits(u)
+		end := base + cancelChunk
+		if end > numValues {
+			end = numValues
+		}
+		for i := base; i < end; i++ {
+			u, err := r.U32(i * 4) // cannot fail: the length was validated above
+			if err != nil {
+				return nil, err
+			}
+			out[i] = math.Float32frombits(u)
+		}
 	}
 	return out, nil
 }

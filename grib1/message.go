@@ -1,6 +1,7 @@
 package grib1
 
 import (
+	"context"
 	"fmt"
 	"math"
 
@@ -169,8 +170,40 @@ func (m *Message) Grid() (*grid.Definition, error) {
 // When a bitmap (section 3) exists, the returned slice has one entry per grid point
 // with NaN at missing points — matching the GRIB2 Values() behavior.
 func (m *Message) Values64() ([]float64, error) {
-	vals, _, err := m.values64()
+	vals, _, err := m.values64(context.Background())
 	return vals, err
+}
+
+// Values64Context is Values64 with cooperative cancellation: ctx == nil means
+// context.Background(); checks run at value-chunk and bitmap-expansion chunk
+// boundaries. Canceled calls return (nil, error wrapping ctx.Err()) with no
+// partial slice. Uncanceled results match Values64 bit for bit.
+func (m *Message) Values64Context(ctx context.Context) ([]float64, error) {
+	vals, _, err := m.values64(ctx)
+	return vals, err
+}
+
+// ValuesContext is Values with cooperative cancellation (same contract as
+// Values64Context, returning GRIB1's float32 view).
+func (m *Message) ValuesContext(ctx context.Context) ([]float32, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	v, err := m.Values64Context(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]float32, len(v))
+	for base := 0; base < len(v); base += bdsCancelChunk {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("grib1: message %d: %w", m.index, err)
+		}
+		end := min(base+bdsCancelChunk, len(v))
+		for i := base; i < end; i++ {
+			out[i] = float32(v[i])
+		}
+	}
+	return out, nil
 }
 
 // Values64WithStats is Values64 plus the summary statistics of the expanded field,
@@ -178,10 +211,16 @@ func (m *Message) Values64() ([]float64, error) {
 // are accumulated while unpacking, so callers that need both avoid a second
 // traversal of the field.
 func (m *Message) Values64WithStats() ([]float64, Stats, error) {
-	return m.values64()
+	return m.values64(context.Background())
 }
 
-func (m *Message) values64() ([]float64, Stats, error) {
+func (m *Message) values64(gctx context.Context) ([]float64, Stats, error) {
+	if gctx == nil {
+		gctx = context.Background()
+	}
+	if err := gctx.Err(); err != nil {
+		return nil, Stats{}, fmt.Errorf("grib1: message %d: %w", m.index, err)
+	}
 	g, err := m.Grid()
 	if err != nil {
 		return nil, Stats{}, err
@@ -217,7 +256,7 @@ func (m *Message) values64() ([]float64, Stats, error) {
 			m.index, n, map[bool]string{true: "the bitmap", false: "the grid"}[m.bms != nil], expect)
 	}
 
-	coded, st, err := m.bds.unpack(n, m.prod.DecimalScaleFactor)
+	coded, st, err := m.bds.unpackContext(gctx, n, m.prod.DecimalScaleFactor)
 	if err != nil {
 		return nil, Stats{}, fmt.Errorf("grib1: message %d: %w", m.index, err)
 	}
@@ -229,12 +268,18 @@ func (m *Message) values64() ([]float64, Stats, error) {
 	// points get NaN.
 	out := make([]float64, numPoints)
 	k := 0
-	for i := 0; i < numPoints; i++ {
-		if m.bms.Present(i) {
-			out[i] = coded[k]
-			k++
-		} else {
-			out[i] = math.NaN()
+	for base := 0; base < numPoints; base += bdsCancelChunk {
+		if err := gctx.Err(); err != nil {
+			return nil, Stats{}, fmt.Errorf("grib1: message %d: %w", m.index, err)
+		}
+		end := min(base+bdsCancelChunk, numPoints)
+		for i := base; i < end; i++ {
+			if m.bms.Present(i) {
+				out[i] = coded[k]
+				k++
+			} else {
+				out[i] = math.NaN()
+			}
 		}
 	}
 	// Bitmap gaps are NaN points in the expanded field: they add to the count and
@@ -247,13 +292,5 @@ func (m *Message) values64() ([]float64, Stats, error) {
 // Values is the float32 view of Values64, kept for API parity with the existing
 // grib.Message.Values. Use Values64 when GRIB1's native precision matters.
 func (m *Message) Values() ([]float32, error) {
-	v, err := m.Values64()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]float32, len(v))
-	for i, x := range v {
-		out[i] = float32(x)
-	}
-	return out, nil
+	return m.ValuesContext(context.Background())
 }

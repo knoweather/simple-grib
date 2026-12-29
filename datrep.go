@@ -1,6 +1,8 @@
 package grib
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
 	"github.com/knoweather/simple-grib/grid"
@@ -77,8 +79,29 @@ func (e *ErrUnsupportedBitmap) Error() string {
 // numeric values: Values returns *pack.ErrNotNumeric — use WebP, WebPInfo or
 // WebPImage instead.
 func (m *Message) Values() ([]float32, error) {
+	return m.ValuesContext(context.Background())
+}
+
+// ValuesContext is Values with cooperative cancellation. ctx == nil is treated
+// as context.Background(). Cancellation is checked between parsing steps and at
+// block/chunk boundaries inside pack decoders (not per value); a single
+// compressed payload block (e.g. one JPEG 2000 tier-1 code block or one stdlib
+// PNG decode call) is not interrupted mid-call. On cancellation it returns no
+// partial slice and an error wrapping ctx.Err() for errors.Is.
+//
+// Decoding runs on the calling goroutine and spawns no background workers, so a
+// canceled call leaves no goroutines behind. Custom pack.Unpacker implementations
+// registered via pack.Register only honor cancellation if they read
+// pack.Context.Context themselves.
+func (m *Message) ValuesContext(ctx context.Context) ([]float32, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("grib: decoding canceled: %w", err)
+	}
 	if m.g1 != nil {
-		return m.g1.Values()
+		return m.g1.ValuesContext(ctx)
 	}
 	g, err := m.Grid()
 	if err != nil {
@@ -134,20 +157,29 @@ func (m *Message) Values() ([]float32, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx := &pack.Context{
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("grib: decoding canceled: %w", err)
+	}
+	pctx := &pack.Context{
 		TemplateNumber: dr.TemplateNumber,
 		Fields:         dr.Fields,
 		Data:           sec7.Data[5:], // octet 6 起：载荷
 		NumValues:      numValues,
 		Bitmap:         bitmap,
 		GridPoints:     gridPoints,
+		Context:        ctx,
 	}
-	vals, err := pack.Unpack(ctx)
-	if err != nil && dr.Fields == nil {
-		// No spec definition and no registered unpacker: an unknown
-		// (unregistered local-use) template — fail with a structured error
-		// carrying the registration hint (ErrUnknownTemplate).
-		return nil, &ErrUnknownTemplate{Section: 5, Number: dr.TemplateNumber}
+	vals, err := pack.Unpack(pctx)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("grib: %w", err)
+		}
+		if dr.Fields == nil {
+			// No spec definition and no registered unpacker: an unknown
+			// (unregistered local-use) template — fail with a structured error
+			// carrying the registration hint (ErrUnknownTemplate).
+			return nil, &ErrUnknownTemplate{Section: 5, Number: dr.TemplateNumber}
+		}
 	}
 	return vals, err
 }
@@ -172,16 +204,38 @@ func (m *Message) Grid() (*grid.Definition, error) {
 // GRIB2 the values are already IEEE binary32; widening them here neither adds
 // nor removes precision (use Values for native precision).
 func (m *Message) Values64() ([]float64, error) {
-	if m.g1 != nil {
-		return m.g1.Values64()
+	return m.Values64Context(context.Background())
+}
+
+// Values64Context is Values64 with the same cooperative cancellation contract
+// as ValuesContext: nil ctx means context.Background(), canceled calls return
+// (nil, error wrapping ctx.Err()) with no partial slice.
+func (m *Message) Values64Context(ctx context.Context) ([]float64, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	v, err := m.Values()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("grib: decoding canceled: %w", err)
+	}
+	if m.g1 != nil {
+		return m.g1.Values64Context(ctx)
+	}
+	v, err := m.ValuesContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]float64, len(v))
-	for i, x := range v {
-		out[i] = float64(x)
+	for base := 0; base < len(v); base += 32768 {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("grib: decoding canceled: %w", err)
+		}
+		end := base + 32768
+		if end > len(v) {
+			end = len(v)
+		}
+		for i := base; i < end; i++ {
+			out[i] = float64(v[i])
+		}
 	}
 	return out, nil
 }
