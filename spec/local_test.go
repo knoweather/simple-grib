@@ -65,10 +65,14 @@ func TestRegisterLocalTableWMOCollision(t *testing.T) {
 	// A real WMO definition inside the local band (per specdata: e.g. 5.200
 	// is WMO-assigned inside section 5's 192-254 band). Scan dynamically so
 	// the test tracks table drift.
+	// Skip locally registered entries (tests may have registered earlier in this
+	// process, e.g. under -count=2): only a WMO definition (Status "Operational")
+	// must reject the override.
 	var wmoNum int
 	found := false
 	for n := spec.LocalBandLowMin; n <= spec.LocalBandLowMax; n++ {
-		if _, ok := spec.Template(5, n); ok {
+		tmpl, ok := spec.Template(5, n)
+		if ok && tmpl.Status == "Operational" {
 			wmoNum, found = n, true
 			break
 		}

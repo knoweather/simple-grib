@@ -2,8 +2,10 @@ package grib
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/knoweather/simple-grib/grib1"
+	"github.com/knoweather/simple-grib/internal/octetio"
 )
 
 // Message 表示一条已解析的 GRIB 消息：原始消息体加上校验过的节列表。它同时
@@ -45,6 +47,15 @@ type Message struct {
 	// differ structurally enough that each keeps its own view instead of
 	// squeezing both into one struct; this type provides a unified facade.
 	g1 *grib1.Message
+	// valOnce caches the immutable GRIB2 fields needed by ValuesContext so
+	// repeated Values calls do not re-parse sections 3/5/6 or allocate Walks.
+	valOnce    sync.Once
+	valGrid    int
+	valNumVals int
+	valDR      *DataRep
+	valBitmap  *octetio.Bits
+	valSec7    []byte
+	valMetaErr error
 }
 
 func newMessage(index int, off int64, data []byte) (*Message, error) {

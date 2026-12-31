@@ -135,6 +135,59 @@ func Unpack(ctx *Context) ([]float32, error) {
 	return vals, nil
 }
 
+// Unpacker64 是 Unpacker 的可选扩展：直接把数值写入 float64 切片，结果必须
+// 与 Unpack 的 float32 结果逐值加宽后完全一致。
+//
+// Unpacker64 is an optional extension to Unpacker for decoders that can write
+// float64 values directly. The result must be bit-identical to widening Unpack's
+// float32 output.
+type Unpacker64 interface {
+	Unpack64(ctx *Context) ([]float64, error)
+}
+
+// Unpack64 解码为 float64。实现 Unpacker64 的内置模板（5.0 简单打包、5.4 IEEE）
+// 直接写 float64 切片，省掉 float32 中间数组与第二遍转换；其余模板经 Unpack
+// 解码后逐值加宽。错误语义与 Unpack 一致。
+//
+// Unpack64 decodes into float64. Built-in templates that implement Unpacker64
+// (5.0 simple packing, 5.4 IEEE) write the float64 slice directly, skipping the
+// intermediate float32 slice and the widening pass; other templates go through
+// Unpack and are widened value by value. Error semantics match Unpack.
+func Unpack64(ctx *Context) ([]float64, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("pack: nil unpack context")
+	}
+	if err := contextErr(ctx.Context); err != nil {
+		return nil, err
+	}
+	u, ok := registry[ctx.TemplateNumber]
+	if !ok {
+		return nil, fmt.Errorf("%w %d", ErrUnsupported, ctx.TemplateNumber)
+	}
+	if u64, ok := u.(Unpacker64); ok {
+		return u64.Unpack64(ctx)
+	}
+	vals, err := u.Unpack(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx2 := nonNilContext(ctx.Context)
+	out := make([]float64, len(vals))
+	for base := 0; base < len(vals); base += cancelChunk {
+		if err := contextErr(ctx2); err != nil {
+			return nil, err
+		}
+		end := base + cancelChunk
+		if end > len(vals) {
+			end = len(vals)
+		}
+		for i := base; i < end; i++ {
+			out[i] = float64(vals[i])
+		}
+	}
+	return out, nil
+}
+
 // simpleUnpacker 解码模板 5.0（网格点数据 - 简单打包）。R/E/D/bits/origType
 // 一律从第 5 段 Walk 读取（字段序按生成的 spec 表：0=R F32，1=E U16，
 // 2=D U16，3=bits U8，4=origType U8），绝不依赖硬编码假设。
@@ -147,17 +200,32 @@ type simpleUnpacker struct{}
 
 func (simpleUnpacker) Name() string { return "simple packing (5.0)" }
 
-func (simpleUnpacker) Unpack(ctx *Context) ([]float32, error) {
+func simpleParamsFrom(ctx *Context) (SimplePacking, error) {
 	if ctx.Fields == nil || ctx.Fields.Len() < 5 {
-		return nil, fmt.Errorf("pack: template 5.0: section 5 fields missing or truncated (walk len %d)", walkLen(ctx.Fields))
+		return SimplePacking{}, fmt.Errorf("pack: template 5.0: section 5 fields missing or truncated (walk len %d)", walkLen(ctx.Fields))
 	}
 	R := ctx.Fields.At(0).F                         // 第 12-15 八位组，已按 10^D 预缩放 / octets 12-15, pre-scaled by 10^D
 	E := int16(smInt16(uint16(ctx.Fields.At(1).U))) // 第 16-17 八位组，符号幅值 / octets 16-17, sign-magnitude
 	D := int16(smInt16(uint16(ctx.Fields.At(2).U))) // 第 18-19 八位组，符号幅值 / octets 18-19, sign-magnitude
 	bits := uint8(ctx.Fields.At(3).U)               // 第 20 八位组 / octet 20
 	origType := uint8(ctx.Fields.At(4).U)           // 第 21 八位组（表 5.1）/ octet 21 (table 5.1)
+	return SimplePacking{R: R, E: E, D: D, Bits: bits, OrigType: origType}, nil
+}
 
-	return simpleDecodeContext(ctx.Context, SimplePacking{R: R, E: E, D: D, Bits: bits, OrigType: origType}, ctx.Data, ctx.NumValues)
+func (simpleUnpacker) Unpack(ctx *Context) ([]float32, error) {
+	p, err := simpleParamsFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return simpleDecodeContext(ctx.Context, p, ctx.Data, ctx.NumValues)
+}
+
+func (simpleUnpacker) Unpack64(ctx *Context) ([]float64, error) {
+	p, err := simpleParamsFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return simpleDecode64Context(ctx.Context, p, ctx.Data, ctx.NumValues)
 }
 
 // smInt16 解码 GRIB2 符号幅值 int16（bit 15 = 符号，低 15 位 = 幅值；
@@ -185,12 +253,28 @@ type ieeeUnpacker struct{}
 
 func (ieeeUnpacker) Name() string { return "IEEE floating point (5.4)" }
 
-func (ieeeUnpacker) Unpack(ctx *Context) ([]float32, error) {
+func ieeeParamsFrom(ctx *Context) (IEEE, error) {
 	if ctx.Fields == nil || ctx.Fields.Len() < 1 {
-		return nil, fmt.Errorf("pack: template 5.4: section 5 fields missing or truncated (walk len %d)", walkLen(ctx.Fields))
+		return IEEE{}, fmt.Errorf("pack: template 5.4: section 5 fields missing or truncated (walk len %d)", walkLen(ctx.Fields))
 	}
 	precision := uint8(ctx.Fields.At(0).U) // 第 12 八位组（表 5.7）/ octet 12 (table 5.7)
-	return ieeeDecodeContext(ctx.Context, IEEE{Precision: precision}, ctx.Data, ctx.NumValues)
+	return IEEE{Precision: precision}, nil
+}
+
+func (ieeeUnpacker) Unpack(ctx *Context) ([]float32, error) {
+	p, err := ieeeParamsFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return ieeeDecodeContext(ctx.Context, p, ctx.Data, ctx.NumValues)
+}
+
+func (ieeeUnpacker) Unpack64(ctx *Context) ([]float64, error) {
+	p, err := ieeeParamsFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return ieeeDecode64Context(ctx.Context, p, ctx.Data, ctx.NumValues)
 }
 
 // placeholderUnpacker 代表需要外部库的编解码器：模板被识别，但没有内置

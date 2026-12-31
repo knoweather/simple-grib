@@ -19,38 +19,26 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 )
 
-var (
-	p6aCLIBinOnce sync.Once
-	p6aCLIBinPath string
-	p6aCLIBinErr  error
-)
-
-// p6aCLIBinary builds cmd/gribdump once per test binary run.
+// p6aCLIBinary builds cmd/gribdump into the test's temp dir. Building per
+// call (instead of caching across the process) keeps repeated runs with
+// -count>1 working: t.TempDir() is removed when each run ends.
 func p6aCLIBinary(t *testing.T) string {
 	t.Helper()
-	p6aCLIBinOnce.Do(func() {
-		dir := t.TempDir()
-		bin := filepath.Join(dir, "gribdump")
-		if runtime.GOOS == "windows" {
-			bin += ".exe" // go build appends the platform suffix
-		}
-		cmd := exec.Command("go", "build", "-o", bin, "./cmd/gribdump")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			p6aCLIBinErr = err
-			t.Logf("go build output: %s", out)
-			return
-		}
-		p6aCLIBinPath = bin
-	})
-	if p6aCLIBinErr != nil {
-		t.Fatalf("build gribdump: %v", p6aCLIBinErr)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "gribdump")
+	if runtime.GOOS == "windows" {
+		bin += ".exe" // go build appends the platform suffix
 	}
-	return p6aCLIBinPath
+	cmd := exec.Command("go", "build", "-o", bin, "./cmd/gribdump")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Logf("go build output: %s", out)
+		t.Fatalf("build gribdump: %v", err)
+	}
+	return bin
 }
 
 // p6aCLIFile mirrors the JSON output model of cmd/gribdump (main.go fileOut).

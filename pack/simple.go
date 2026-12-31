@@ -122,9 +122,24 @@ func simpleDecode(p SimplePacking, data []byte, numValues int) ([]float32, error
 }
 
 // simpleDecodeContext is simpleDecode with cancellation checks at value-chunk
-// boundaries (cancelChunk values). Bit extraction and the value formula keep the
-// exact operation order of simpleDecode, so uncanceled output is bit-identical.
+// boundaries (cancelChunk values).
 func simpleDecodeContext(ctx context.Context, p SimplePacking, data []byte, numValues int) ([]float32, error) {
+	return simpleDecodeTyped[float32](ctx, p, data, numValues)
+}
+
+// simpleDecode64Context decodes into float64 directly. Every value is rounded
+// to float32 before widening, so the result is bit-identical to
+// float64(v) for each v of simpleDecodeContext while avoiding the float32
+// intermediate slice and the second pass that would widen it.
+func simpleDecode64Context(ctx context.Context, p SimplePacking, data []byte, numValues int) ([]float64, error) {
+	return simpleDecodeTyped[float64](ctx, p, data, numValues)
+}
+
+// simpleDecodeTyped is the shared template 5.0 decoder for the float32 and
+// float64 views. The byte-aligned widths (8/16/32) slice the payload and
+// output per chunk and unroll the 16/32-bit loops so the compiler can drop
+// the per-value bounds checks; other widths use the spanning sliding window.
+func simpleDecodeTyped[T ~float32 | ~float64](ctx context.Context, p SimplePacking, data []byte, numValues int) ([]T, error) {
 	ctx = nonNilContext(ctx)
 	if err := contextErr(ctx); err != nil {
 		return nil, err
@@ -150,9 +165,9 @@ func simpleDecodeContext(ctx context.Context, p SimplePacking, data []byte, numV
 	fR := float64(p.R)
 	eZero, dZero := p.E == 0, p.D == 0
 
-	out := make([]float32, numValues)
+	out := make([]T, numValues)
 	if p.Bits == 0 {
-		v := float32((0*twoE + fR) * tenMinusD)
+		v := T(float32((0*twoE + fR) * tenMinusD))
 		for base := 0; base < numValues; base += cancelChunk {
 			if err := contextErr(ctx); err != nil {
 				return nil, err
@@ -161,8 +176,9 @@ func simpleDecodeContext(ctx context.Context, p SimplePacking, data []byte, numV
 			if end > numValues {
 				end = numValues
 			}
-			for i := base; i < end; i++ {
-				out[i] = v
+			o := out[base:end]
+			for k := range o {
+				o[k] = v
 			}
 		}
 		return out, nil
@@ -184,27 +200,49 @@ func simpleDecodeContext(ctx context.Context, p SimplePacking, data []byte, numV
 		if end > numValues {
 			end = numValues
 		}
+		o := out[base:end]
 		switch W {
 		case 8:
-			for i := base; i < end; i++ {
-				out[i] = scaleSimple(uint32(data[i]), twoE, fR, tenMinusD, eZero, dZero)
+			d := data[base:end]
+			for k := range o {
+				o[k] = T(scaleSimple(uint32(d[k]), twoE, fR, tenMinusD, eZero, dZero))
 			}
 		case 16:
-			j := base * 2
-			for i := base; i < end; i++ {
-				raw := uint32(data[j])<<8 | uint32(data[j+1])
+			d := data[2*base : 2*end]
+			j, k := 0, 0
+			for ; k+4 <= len(o); k += 4 {
+				r0 := uint32(d[j])<<8 | uint32(d[j+1])
+				r1 := uint32(d[j+2])<<8 | uint32(d[j+3])
+				r2 := uint32(d[j+4])<<8 | uint32(d[j+5])
+				r3 := uint32(d[j+6])<<8 | uint32(d[j+7])
+				j += 8
+				o[k] = T(scaleSimple(r0, twoE, fR, tenMinusD, eZero, dZero))
+				o[k+1] = T(scaleSimple(r1, twoE, fR, tenMinusD, eZero, dZero))
+				o[k+2] = T(scaleSimple(r2, twoE, fR, tenMinusD, eZero, dZero))
+				o[k+3] = T(scaleSimple(r3, twoE, fR, tenMinusD, eZero, dZero))
+			}
+			for ; k < len(o); k++ {
+				raw := uint32(d[j])<<8 | uint32(d[j+1])
 				j += 2
-				out[i] = scaleSimple(raw, twoE, fR, tenMinusD, eZero, dZero)
+				o[k] = T(scaleSimple(raw, twoE, fR, tenMinusD, eZero, dZero))
 			}
 		case 32:
-			j := base * 4
-			for i := base; i < end; i++ {
-				raw := uint32(data[j])<<24 | uint32(data[j+1])<<16 | uint32(data[j+2])<<8 | uint32(data[j+3])
+			d := data[4*base : 4*end]
+			j, k := 0, 0
+			for ; k+2 <= len(o); k += 2 {
+				r0 := uint32(d[j])<<24 | uint32(d[j+1])<<16 | uint32(d[j+2])<<8 | uint32(d[j+3])
+				r1 := uint32(d[j+4])<<24 | uint32(d[j+5])<<16 | uint32(d[j+6])<<8 | uint32(d[j+7])
+				j += 8
+				o[k] = T(scaleSimple(r0, twoE, fR, tenMinusD, eZero, dZero))
+				o[k+1] = T(scaleSimple(r1, twoE, fR, tenMinusD, eZero, dZero))
+			}
+			for ; k < len(o); k++ {
+				raw := uint32(d[j])<<24 | uint32(d[j+1])<<16 | uint32(d[j+2])<<8 | uint32(d[j+3])
 				j += 4
-				out[i] = scaleSimple(raw, twoE, fR, tenMinusD, eZero, dZero)
+				o[k] = T(scaleSimple(raw, twoE, fR, tenMinusD, eZero, dZero))
 			}
 		default:
-			for i := base; i < end; i++ {
+			for k := range o {
 				for nbits < W && pos < len(data) {
 					win = win<<8 | uint64(data[pos])
 					pos++
@@ -212,7 +250,7 @@ func simpleDecodeContext(ctx context.Context, p SimplePacking, data []byte, numV
 				}
 				raw := uint32((win >> uint(nbits-W)) & mask)
 				nbits -= W
-				out[i] = scaleSimple(raw, twoE, fR, tenMinusD, eZero, dZero)
+				o[k] = T(scaleSimple(raw, twoE, fR, tenMinusD, eZero, dZero))
 			}
 		}
 	}

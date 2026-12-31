@@ -37,7 +37,24 @@ const (
 
 // zeroCodingContext 把邻域显著性模式映射到九个零编码上下文之一，
 // 具体取决于子带朝向。
+var jpcZcLUT [4][256]int
+
+func init() {
+	for o := 0; o < 4; o++ {
+		for f8 := 0; f8 < 256; f8++ {
+			jpcZcLUT[o][f8] = zeroCodingContextSlow(int32(f8), o)
+		}
+	}
+}
+
 func zeroCodingContext(f int32, orient int) int {
+	if uint(orient) < 4 {
+		return jpcZcLUT[orient][int(f)&0xff]
+	}
+	return zeroCodingContextSlow(f, orient)
+}
+
+func zeroCodingContextSlow(f int32, orient int) int {
 	h := boolInt(f&jpcWSIG != 0) + boolInt(f&jpcESIG != 0)
 	v := boolInt(f&jpcNSIG != 0) + boolInt(f&jpcSSIG != 0)
 	d := boolInt(f&jpcNWSIG != 0) + boolInt(f&jpcNESIG != 0) +
@@ -133,44 +150,53 @@ func signCounts(f int32) (hc, vc int) {
 	return hc, vc
 }
 
-// signPrediction 依据已显著的邻居，预测一个新变为显著采样点的符号。
-func signPrediction(f int32) bool {
-	hc, vc := signCounts(f)
-	if hc == 0 && vc == 0 {
-		return false
-	}
-	return !(hc > 0 || (hc == 0 && vc > 0))
-}
+// signTable 把邻域显著性/符号标志（f 的 bit 4..11）映射为
+// (上下文号, 预测符号)：低 8 位为上下文号，bit 15 为预测为负。
+var signTable [256]uint16
 
-// signCodingContext 把邻域显著性/符号模式映射到五个符号编码上下文之一。
-func signCodingContext(f int32) int {
-	hc, vc := signCounts(f)
-	if hc < 0 {
-		hc, vc = -hc, -vc
-	}
-	var n int
-	if hc == 0 {
-		if vc == -1 {
-			n = 1
-		} else if vc == 0 {
-			n = 0
+func init() {
+	for k := 0; k < 256; k++ {
+		f := int32(k << 4)
+		hc, vc := signCounts(f)
+		pred := false
+		if !(hc == 0 && vc == 0) {
+			pred = !(hc > 0 || (hc == 0 && vc > 0))
+		}
+		if hc < 0 {
+			hc, vc = -hc, -vc
+		}
+		var n int
+		if hc == 0 {
+			if vc == -1 {
+				n = 1
+			} else if vc == 0 {
+				n = 0
+			} else {
+				n = 1
+			}
 		} else {
-			n = 1
+			switch vc {
+			case -1:
+				n = 2
+			case 0:
+				n = 3
+			default:
+				n = 4
+			}
 		}
-	} else {
-		switch vc {
-		case -1:
-			n = 2
-		case 0:
-			n = 3
-		default:
-			n = 4
+		entry := uint16(jpcScCtxNo + n)
+		if pred {
+			entry |= 0x8000
 		}
+		signTable[k] = entry
 	}
-	return jpcScCtxNo + n
 }
 
-// magnitudeContext 返回被精化采样点的幅度上下文。
+func signContextAndPrediction(f int32) (int, bool) {
+	e := signTable[(f>>4)&0xff]
+	return int(e & 0xff), e&0x8000 != 0
+}
+
 func magnitudeContext(f int32) int {
 	var n int
 	if f&jpcREFINE == 0 {
@@ -192,36 +218,39 @@ func boolInt(b bool) int {
 
 // updateFlags 把一个新变为显著的采样点记录到其邻居的状态中。
 func updateFlags(flags []int32, fp, fstep int, negative, vcausal bool) {
-	np := fp - fstep
-	sp := fp + fstep
+	o := fp - fstep - 1
+	fl := flags[o : o+2*fstep+3]
+	np := 1
+	fpIdx := fstep + 1
+	sp := 2*fstep + 1
 	if vcausal {
-		flags[sp-1] |= jpcNESIG
-		flags[sp+1] |= jpcNWSIG
+		fl[sp-1] |= jpcNESIG
+		fl[sp+1] |= jpcNWSIG
 		if negative {
-			flags[sp] |= jpcNSIG | jpcNSGN
-			flags[fp-1] |= jpcESIG | jpcESGN
-			flags[fp+1] |= jpcWSIG | jpcWSGN
+			fl[sp] |= jpcNSIG | jpcNSGN
+			fl[fpIdx-1] |= jpcESIG | jpcESGN
+			fl[fpIdx+1] |= jpcWSIG | jpcWSGN
 		} else {
-			flags[sp] |= jpcNSIG
-			flags[fp-1] |= jpcESIG
-			flags[fp+1] |= jpcWSIG
+			fl[sp] |= jpcNSIG
+			fl[fpIdx-1] |= jpcESIG
+			fl[fpIdx+1] |= jpcWSIG
 		}
 		return
 	}
-	flags[np-1] |= jpcSESIG
-	flags[np+1] |= jpcSWSIG
-	flags[sp-1] |= jpcNESIG
-	flags[sp+1] |= jpcNWSIG
+	fl[np-1] |= jpcSESIG
+	fl[np+1] |= jpcSWSIG
+	fl[sp-1] |= jpcNESIG
+	fl[sp+1] |= jpcNWSIG
 	if negative {
-		flags[np] |= jpcSSIG | jpcSSGN
-		flags[sp] |= jpcNSIG | jpcNSGN
-		flags[fp-1] |= jpcESIG | jpcESGN
-		flags[fp+1] |= jpcWSIG | jpcWSGN
+		fl[np] |= jpcSSIG | jpcSSGN
+		fl[sp] |= jpcNSIG | jpcNSGN
+		fl[fpIdx-1] |= jpcESIG | jpcESGN
+		fl[fpIdx+1] |= jpcWSIG | jpcWSGN
 	} else {
-		flags[np] |= jpcSSIG
-		flags[sp] |= jpcNSIG
-		flags[fp-1] |= jpcESIG
-		flags[fp+1] |= jpcWSIG
+		fl[np] |= jpcSSIG
+		fl[sp] |= jpcNSIG
+		fl[fpIdx-1] |= jpcESIG
+		fl[fpIdx+1] |= jpcWSIG
 	}
 }
 
@@ -237,26 +266,30 @@ type cblkPass struct {
 	height int
 }
 
-func newCblkPass(width, height int, data []int32, dbase, dstep int) *cblkPass {
-	return &cblkPass{
-		flags:  make([]int32, (height+2)*(width+2)),
-		fstep:  width + 2,
-		data:   data,
-		dbase:  dbase,
-		dstep:  dstep,
-		width:  width,
-		height: height,
+// reset reinitializes p for a new code block, reusing the flags backing array.
+func (p *cblkPass) reset(width, height int, data []int32, dbase, dstep int) {
+	p.fstep = width + 2
+	need := (height + 2) * p.fstep
+	if cap(p.flags) < need {
+		p.flags = make([]int32, need)
+	} else {
+		p.flags = p.flags[:need]
+		clear(p.flags)
 	}
+	p.data = data
+	p.dbase = dbase
+	p.dstep = dstep
+	p.width = width
+	p.height = height
 }
 
 // sigStep 解码 significance 通道中的一个采样点。
 func (p *cblkPass) sigStep(mq *mqDecoder, fp, dp int, oneplushalf int32, orient int) {
 	f := p.flags[fp]
 	if f&jpcOTHSIG != 0 && f&(jpcSIG|jpcVISIT) == 0 {
-		mq.setCurCtx(zeroCodingContext(f, orient))
-		if mq.getbit() {
-			mq.setCurCtx(signCodingContext(f))
-			v := mq.getbit() != signPrediction(f)
+		if mq.getbit(zeroCodingContext(f, orient)) {
+			sc, sp := signContextAndPrediction(f)
+			v := mq.getbit(sc) != sp
 			updateFlags(p.flags, fp, p.fstep, v, false)
 			p.flags[fp] |= jpcSIG
 			if v {
@@ -311,8 +344,7 @@ func (p *cblkPass) sigpass(mq *mqDecoder, bitpos, orient int) {
 func (p *cblkPass) refStep(mq *mqDecoder, fp, dp int, poshalf, neghalf int32) {
 	f := p.flags[fp]
 	if f&(jpcSIG|jpcVISIT) == jpcSIG {
-		mq.setCurCtx(magnitudeContext(f))
-		v := mq.getbit()
+		v := mq.getbit(magnitudeContext(f))
 		t := neghalf
 		if v {
 			t = poshalf
@@ -361,8 +393,7 @@ func (p *cblkPass) clnStep(mq *mqDecoder, fp, dp int, oneplushalf int32, orient 
 	f := p.flags[fp]
 	if !skipZeroCoding {
 		if f&(jpcSIG|jpcVISIT) == 0 {
-			mq.setCurCtx(zeroCodingContext(f, orient))
-			if mq.getbit() {
+			if mq.getbit(zeroCodingContext(f, orient)) {
 				p.clnSignificant(mq, fp, dp, f, oneplushalf)
 			}
 		}
@@ -373,8 +404,8 @@ func (p *cblkPass) clnStep(mq *mqDecoder, fp, dp int, oneplushalf int32, orient 
 }
 
 func (p *cblkPass) clnSignificant(mq *mqDecoder, fp, dp int, f int32, oneplushalf int32) {
-	mq.setCurCtx(signCodingContext(f))
-	v := mq.getbit() != signPrediction(f)
+	sc, sp := signContextAndPrediction(f)
+	v := mq.getbit(sc) != sp
 	if v {
 		p.data[dp] = -oneplushalf
 	} else {
@@ -412,13 +443,11 @@ func (p *cblkPass) clnpass(mq *mqDecoder, bitpos, orient int) {
 					idx += p.fstep
 				}
 				if clean {
-					mq.setCurCtx(jpcAggCtxNo)
-					if !mq.getbit() {
+					if !mq.getbit(jpcAggCtxNo) {
 						continue
 					}
-					mq.setCurCtx(jpcUCtxNo)
-					runlen := boolInt(mq.getbit())
-					runlen = (runlen << 1) | boolInt(mq.getbit())
+					runlen := boolInt(mq.getbit(jpcUCtxNo))
+					runlen = (runlen << 1) | boolInt(mq.getbit(jpcUCtxNo))
 					fp = fbase + runlen*p.fstep
 					dp = dbase + runlen*p.dstep
 					k = vscanlen - runlen

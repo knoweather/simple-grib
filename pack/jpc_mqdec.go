@@ -65,6 +65,22 @@ var mqStates = [94]mqState{
 	{0x5601, false, 92, 92}, {0x5601, true, 93, 93},
 }
 
+var (
+	mqQe   [94]uint32
+	mqMps  [94]bool
+	mqNmps [94]int
+	mqNlps [94]int
+)
+
+func init() {
+	for i, st := range mqStates {
+		mqQe[i] = uint32(st.qeval)
+		mqMps[i] = st.mps
+		mqNmps[i] = st.nmps
+		mqNlps[i] = st.nlps
+	}
+}
+
 // mqCtxInit 是单个 MQ 上下文的初始状态。
 type mqCtxInit struct {
 	ind int
@@ -112,14 +128,9 @@ type mqDecoder struct {
 	creg  uint32
 	areg  uint32
 	ctreg int
-	ctx   []int // 每个上下文的状态索引
-	cur   int
+	ctx   [jpcNumCtxs]int // 每个上下文的状态索引
 	prev  byte
 	eof   bool
-}
-
-func newMQDecoder(data []byte) *mqDecoder {
-	return &mqDecoder{data: data, ctx: make([]int, jpcNumCtxs)}
 }
 
 // resetContexts 恢复各上下文的初始概率。
@@ -132,8 +143,6 @@ func (d *mqDecoder) resetContexts() {
 	}
 }
 
-func (d *mqDecoder) setCurCtx(n int) { d.cur = n }
-
 // init 载入 segment 的头两个字节（即 MQ 初始化）。
 func (d *mqDecoder) init() {
 	d.eof = false
@@ -145,7 +154,8 @@ func (d *mqDecoder) init() {
 	}
 	d.prev = c
 	d.creg += uint32(c) << 16
-	d.byteIn()
+	d.ctreg = 8
+	d.creg, d.ctreg = d.byteInReg(d.creg, 0)
 	d.creg <<= 7
 	d.ctreg -= 7
 	d.areg = 0x8000
@@ -160,86 +170,87 @@ func (d *mqDecoder) readByte() (byte, bool) {
 	return b, true
 }
 
-// byteIn 即 BYTEIN 算法，包含 0xFF 字节填充规则。
-func (d *mqDecoder) byteIn() {
-	var c byte
-	if !d.eof {
-		var ok bool
-		c, ok = d.readByte()
-		if !ok {
-			d.eof = true
-			c = 0xff
+// getbit 用上下文 cx 解码一个符号。重归一化直接在本函数内用局部变量完成，
+// 避免逐 bit 的 renormD 调用与 mqState 结构体拷贝。
+func (d *mqDecoder) getbit(cx int) bool {
+	s := d.ctx[cx]
+	qe := mqQe[s]
+	a := d.areg - qe
+	c := d.creg
+	if c >= qe<<16 {
+		c -= qe << 16
+		if a&0x8000 != 0 {
+			d.creg = c
+			d.areg = a
+			return mqMps[s]
 		}
-		prev := d.prev
-		d.prev = c
-		if prev == 0xff {
-			if c > 0x8f {
-				d.creg += 0xff00
-				d.ctreg = 8
-			} else {
-				d.creg += uint32(c) << 9
-				d.ctreg = 7
-			}
+		var bit bool
+		if a < qe {
+			d.ctx[cx] = mqNlps[s]
+			bit = !mqMps[s]
 		} else {
-			d.creg += uint32(c) << 8
-			d.ctreg = 8
+			d.ctx[cx] = mqNmps[s]
+			bit = mqMps[s]
 		}
-	} else {
-		d.creg += 0xff00
-		d.ctreg = 8
-	}
-}
-
-func (d *mqDecoder) renormD() {
-	for {
-		if d.ctreg == 0 {
-			d.byteIn()
+		ct := d.ctreg
+		for a&0x8000 == 0 {
+			if ct == 0 {
+				c, ct = d.byteInReg(c, ct)
+			}
+			a <<= 1
+			c <<= 1
+			ct--
 		}
-		d.areg <<= 1
-		d.creg <<= 1
-		d.ctreg--
-		if d.areg&0x8000 != 0 {
-			return
-		}
-	}
-}
-
-func (d *mqDecoder) mpsExchange(state mqState) bool {
-	if d.areg < uint32(state.qeval) {
-		d.ctx[d.cur] = state.nlps
-		return !state.mps
-	}
-	d.ctx[d.cur] = state.nmps
-	return state.mps
-}
-
-func (d *mqDecoder) lpsExchange(state mqState) bool {
-	if d.areg >= uint32(state.qeval) {
-		d.areg = uint32(state.qeval)
-		d.ctx[d.cur] = state.nlps
-		return !state.mps
-	}
-	d.areg = uint32(state.qeval)
-	d.ctx[d.cur] = state.nmps
-	return state.mps
-}
-
-// getbit 用当前上下文解码一个符号。
-func (d *mqDecoder) getbit() bool {
-	state := mqStates[d.ctx[d.cur]]
-	d.areg -= uint32(state.qeval)
-	if d.creg >= uint32(state.qeval)<<16 {
-		d.creg -= uint32(state.qeval) << 16
-		if d.areg&0x8000 != 0 {
-			// A 仍保留其最高位的 1：此时解码出 MPS，
-			// 既不做状态转移也不做重归一化。
-			return state.mps
-		}
-		bit := d.mpsExchange(state)
-		d.renormD()
+		d.areg = a
+		d.creg = c
+		d.ctreg = ct
 		return bit
 	}
-	bit := d.lpsExchange(state)
-	d.renormD()
+	var bit bool
+	if a >= qe {
+		a = qe
+		d.ctx[cx] = mqNlps[s]
+		bit = !mqMps[s]
+	} else {
+		a = qe
+		d.ctx[cx] = mqNmps[s]
+		bit = mqMps[s]
+	}
+	ct := d.ctreg
+	for a&0x8000 == 0 {
+		if ct == 0 {
+			c, ct = d.byteInReg(c, ct)
+		}
+		a <<= 1
+		c <<= 1
+		ct--
+	}
+	d.areg = a
+	d.creg = c
+	d.ctreg = ct
 	return bit
+}
+
+// byteInReg runs BYTEIN on local (c, ct) registers.
+func (d *mqDecoder) byteInReg(c uint32, ct int) (uint32, int) {
+	if !d.eof {
+		var b byte
+		if d.pos < len(d.data) {
+			b = d.data[d.pos]
+			d.pos++
+		} else {
+			d.eof = true
+			b = 0xff
+		}
+		prev := d.prev
+		d.prev = b
+		if prev == 0xff {
+			if b > 0x8f {
+				return c + 0xff00, 8
+			}
+			return c + uint32(b)<<9, 7
+		}
+		return c + uint32(b)<<8, 8
+	}
+	return c + 0xff00, 8
 }

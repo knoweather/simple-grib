@@ -103,85 +103,118 @@ func (m *Message) ValuesContext(ctx context.Context) ([]float32, error) {
 	if m.g1 != nil {
 		return m.g1.ValuesContext(ctx)
 	}
-	g, err := m.Grid()
+	pctx, err := m.valuesContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	dr, err := m.DataRep()
+	vals, err := pack.Unpack(pctx)
 	if err != nil {
+		return nil, m.unpackErr(err)
+	}
+	return vals, nil
+}
+
+// valuesContext validates the per-message metadata and builds the pack context
+// shared by ValuesContext and Values64Context.
+func (m *Message) valuesContext(ctx context.Context) (*pack.Context, error) {
+	if err := m.valuesMeta(); err != nil {
 		return nil, err
 	}
-	if dr.TemplateNumber == pack.TemplateWebP {
-		// 5.49152 是图像载荷：像素不是 GRIB 数值。早于 numberOfValues/网格
-		// 交叉校验返回，给出可操作的错误（图像走 Message.WebP/WebPImage）。
-		// 5.49152 carries an image: pixels are not GRIB values. Return before
-		// the numberOfValues/grid cross-check so the error is actionable (read
-		// the image through Message.WebP/WebPImage instead).
-		return nil, &pack.ErrNotNumeric{Template: dr.TemplateNumber, Format: "WebP image"}
-	}
-	gridPoints := g.NumPoints()
-	numValues := dr.NumValues
-
-	// Cross-check the authoritative declared point count (section 3 octets
-	// 7-10, added by WMO EC-2025 amendments) against the grid-derived size.
-	if declared := g.NumPointsDeclared(); declared > 0 && declared != gridPoints {
-		return nil, fmt.Errorf("grib: section 3 declares %d data points but the grid definition computes %d",
-			declared, gridPoints)
-	}
-
-	var bitmap *octetio.Bits
-	if sec6, ok := m.byNum[6]; ok {
-		ind, err := octetio.New(sec6.Data).U8(5) // octet 6：指示符（表 6.0）
-		if err != nil {
-			return nil, fmt.Errorf("grib: section 6 too short for the bitmap indicator: %w", err)
-		}
-		switch {
-		case ind == 0:
-			bitmap = octetio.NewBits(sec6.Data[6:]) // octets 7+
-			if got := bitmap.Popcount(gridPoints); got != numValues {
-				return nil, fmt.Errorf("grib: section 6: bitmap popcount over %d grid points is %d, want numberOfValues %d",
-					gridPoints, got, numValues)
-			}
-		case ind == 255:
-			// No bitmap applies; nothing to validate here.
-		default:
-			return nil, &ErrUnsupportedBitmap{Indicator: int(ind)}
-		}
-	}
-	if bitmap == nil && numValues != gridPoints {
-		return nil, fmt.Errorf("grib: numberOfValues %d != grid point count %d (no bitmap to reconcile)",
-			numValues, gridPoints)
-	}
-
-	sec7, err := m.Section(7)
-	if err != nil {
-		return nil, err
+	if m.valTemplateIsWebP() {
+		return nil, &pack.ErrNotNumeric{Template: m.valDR.TemplateNumber, Format: "WebP image"}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("grib: decoding canceled: %w", err)
 	}
-	pctx := &pack.Context{
-		TemplateNumber: dr.TemplateNumber,
-		Fields:         dr.Fields,
-		Data:           sec7.Data[5:], // octet 6 起：载荷
-		NumValues:      numValues,
-		Bitmap:         bitmap,
-		GridPoints:     gridPoints,
+	return &pack.Context{
+		TemplateNumber: m.valDR.TemplateNumber,
+		Fields:         m.valDR.Fields,
+		Data:           m.valSec7,
+		NumValues:      m.valNumVals,
+		Bitmap:         m.valBitmap,
+		GridPoints:     m.valGrid,
 		Context:        ctx,
+	}, nil
+}
+
+// unpackErr maps a pack error to the Message API contract: cancellation is
+// re-wrapped so errors.Is keeps working, and an unknown template without spec
+// fields is reported as ErrUnknownTemplate.
+func (m *Message) unpackErr(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("grib: %w", err)
 	}
-	vals, err := pack.Unpack(pctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("grib: %w", err)
-		}
-		if dr.Fields == nil {
-			// No spec definition and no registered unpacker: an unknown
-			// (unregistered local-use) template — fail with a structured error
-			// carrying the registration hint (ErrUnknownTemplate).
-			return nil, &ErrUnknownTemplate{Section: 5, Number: dr.TemplateNumber}
-		}
+	if m.valDR.Fields == nil {
+		return &ErrUnknownTemplate{Section: 5, Number: m.valDR.TemplateNumber}
 	}
-	return vals, err
+	return err
+}
+
+func (m *Message) valTemplateIsWebP() bool {
+	return m.valDR != nil && m.valDR.TemplateNumber == pack.TemplateWebP
+}
+
+func (m *Message) valuesMeta() error {
+	m.valOnce.Do(func() {
+		g, err := m.Grid()
+		if err != nil {
+			m.valMetaErr = err
+			return
+		}
+		dr, err := m.DataRep()
+		if err != nil {
+			m.valMetaErr = err
+			return
+		}
+		m.valGrid = g.NumPoints()
+		m.valNumVals = dr.NumValues
+		m.valDR = dr
+		if dr.TemplateNumber == pack.TemplateWebP {
+			// 5.49152 是图像载荷，先报 ErrNotNumeric，不跑数值点数校验。
+			return
+		}
+
+		if declared := g.NumPointsDeclared(); declared > 0 && declared != m.valGrid {
+			m.valMetaErr = fmt.Errorf("grib: section 3 declares %d data points but the grid definition computes %d",
+				declared, m.valGrid)
+			return
+		}
+
+		var bitmap *octetio.Bits
+		if sec6, ok := m.byNum[6]; ok {
+			ind, err := octetio.New(sec6.Data).U8(5)
+			if err != nil {
+				m.valMetaErr = fmt.Errorf("grib: section 6 too short for the bitmap indicator: %w", err)
+				return
+			}
+			switch {
+			case ind == 0:
+				bitmap = octetio.NewBits(sec6.Data[6:])
+				if got := bitmap.Popcount(m.valGrid); got != m.valNumVals {
+					m.valMetaErr = fmt.Errorf("grib: section 6: bitmap popcount over %d grid points is %d, want numberOfValues %d",
+						m.valGrid, got, m.valNumVals)
+					return
+				}
+			case ind == 255:
+			default:
+				m.valMetaErr = &ErrUnsupportedBitmap{Indicator: int(ind)}
+				return
+			}
+		}
+		if bitmap == nil && m.valNumVals != m.valGrid {
+			m.valMetaErr = fmt.Errorf("grib: numberOfValues %d != grid point count %d (no bitmap to reconcile)",
+				m.valNumVals, m.valGrid)
+			return
+		}
+		sec7, err := m.Section(7)
+		if err != nil {
+			m.valMetaErr = err
+			return
+		}
+		m.valBitmap = bitmap
+		m.valSec7 = sec7.Data[5:]
+	})
+	return m.valMetaErr
 }
 
 // Grid parses the section 3 grid definition (delegated to the grid package).
@@ -201,8 +234,10 @@ func (m *Message) Grid() (*grid.Definition, error) {
 // For GRIB1 this is native precision: the reference value is an IBM float
 // (24-bit mantissa) and the formula (R + X·2^E)·10^(−D) is evaluated in
 // float64 — a direct downcast to float32 would lose significant digits. For
-// GRIB2 the values are already IEEE binary32; widening them here neither adds
-// nor removes precision (use Values for native precision).
+// GRIB2 the values are IEEE binary32; widening them neither adds nor removes
+// precision (use Values for native precision). Simple (5.0) and IEEE (5.4)
+// GRIB2 fields decode straight into the float64 slice, the rest are widened
+// from their float32 result.
 func (m *Message) Values64() ([]float64, error) {
 	return m.Values64Context(context.Background())
 }
@@ -220,22 +255,13 @@ func (m *Message) Values64Context(ctx context.Context) ([]float64, error) {
 	if m.g1 != nil {
 		return m.g1.Values64Context(ctx)
 	}
-	v, err := m.ValuesContext(ctx)
+	pctx, err := m.valuesContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]float64, len(v))
-	for base := 0; base < len(v); base += 32768 {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("grib: decoding canceled: %w", err)
-		}
-		end := base + 32768
-		if end > len(v) {
-			end = len(v)
-		}
-		for i := base; i < end; i++ {
-			out[i] = float64(v[i])
-		}
+	vals, err := pack.Unpack64(pctx)
+	if err != nil {
+		return nil, m.unpackErr(err)
 	}
-	return out, nil
+	return vals, nil
 }

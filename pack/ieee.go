@@ -34,6 +34,16 @@ func ieeeDecode(p IEEE, data []byte, numValues int) ([]float32, error) {
 }
 
 func ieeeDecodeContext(ctx context.Context, p IEEE, data []byte, numValues int) ([]float32, error) {
+	return ieeeDecodeTyped[float32](ctx, p, data, numValues)
+}
+
+// ieeeDecode64Context decodes straight into float64 (each binary32 sample is
+// widened, which is exact) without an intermediate float32 slice.
+func ieeeDecode64Context(ctx context.Context, p IEEE, data []byte, numValues int) ([]float64, error) {
+	return ieeeDecodeTyped[float64](ctx, p, data, numValues)
+}
+
+func ieeeDecodeTyped[T ~float32 | ~float64](ctx context.Context, p IEEE, data []byte, numValues int) ([]T, error) {
 	if err := contextErr(ctx); err != nil {
 		return nil, err
 	}
@@ -43,7 +53,7 @@ func ieeeDecodeContext(ctx context.Context, p IEEE, data []byte, numValues int) 
 	if len(data) != numValues*4 {
 		return nil, fmt.Errorf("pack: template 5.4: data length %d != numValues×4 = %d", len(data), numValues*4)
 	}
-	out := make([]float32, numValues)
+	out := make([]T, numValues)
 	r := octetio.New(data)
 	for base := 0; base < numValues; base += cancelChunk {
 		if err := contextErr(ctx); err != nil {
@@ -58,7 +68,7 @@ func ieeeDecodeContext(ctx context.Context, p IEEE, data []byte, numValues int) 
 			if err != nil {
 				return nil, err
 			}
-			out[i] = math.Float32frombits(u)
+			out[i] = T(math.Float32frombits(u))
 		}
 	}
 	return out, nil

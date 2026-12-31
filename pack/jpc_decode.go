@@ -229,46 +229,46 @@ func (t *jpcTileDecoder) buildGeometry() error {
 
 					cw := 1 << cblkWexpn
 					ch := 1 << cblkHexpn
-					cblkxstart, cblkystart := cbgxstart, cbgystart
-					for {
-						tmpxstart := cblkxstart
-						if prc.xstart > tmpxstart {
-							tmpxstart = prc.xstart
-						}
-						tmpystart := cblkystart
-						if prc.ystart > tmpystart {
-							tmpystart = prc.ystart
-						}
-						tmpxend := cblkxstart + cw
-						if prc.xend < tmpxend {
-							tmpxend = prc.xend
-						}
-						tmpyend := cblkystart + ch
-						if prc.yend < tmpyend {
-							tmpyend = prc.yend
-						}
-						if tmpxend > tmpxstart && tmpyend > tmpystart {
-							prc.cblks = append(prc.cblks, &jpcCblk{
-								x0:          tmpxstart - bnd.xstart,
-								y0:          tmpystart - bnd.ystart,
-								x1:          tmpxend - bnd.xstart,
-								y1:          tmpyend - bnd.ystart,
-								numlenbits:  3,
-								curseg:      0,
-								firstpassno: -1,
-							})
-						}
-						cblkxstart += cw
-						if cblkxstart >= cbgxend {
-							cblkxstart = cbgxstart
-							cblkystart += ch
-							if cblkystart >= cbgyend {
-								break
+					ncb := numhcblks * numvcblks
+					cblkStore := make([]jpcCblk, ncb)
+					prc.cblks = make([]*jpcCblk, ncb)
+					ci := 0
+					for y := tlcblkystart; y < brcblkyend; y += ch {
+						for x := tlcblkxstart; x < brcblkxend; x += cw {
+							tmpxstart := x
+							if prc.xstart > tmpxstart {
+								tmpxstart = prc.xstart
+							}
+							tmpystart := y
+							if prc.ystart > tmpystart {
+								tmpystart = prc.ystart
+							}
+							tmpxend := x + cw
+							if prc.xend < tmpxend {
+								tmpxend = prc.xend
+							}
+							tmpyend := y + ch
+							if prc.yend < tmpyend {
+								tmpyend = prc.yend
+							}
+							if tmpxend > tmpxstart && tmpyend > tmpystart {
+								cblkStore[ci] = jpcCblk{
+									x0:          tmpxstart - bnd.xstart,
+									y0:          tmpystart - bnd.ystart,
+									x1:          tmpxend - bnd.xstart,
+									y1:          tmpyend - bnd.ystart,
+									numlenbits:  3,
+									curseg:      0,
+									firstpassno: -1,
+								}
+								prc.cblks[ci] = &cblkStore[ci]
+								ci++
 							}
 						}
 					}
-					if len(prc.cblks) != numhcblks*numvcblks {
-						return &ErrJPCMalformed{Reason: fmt.Sprintf("level %d band %d precinct %d: enumerated %d code blocks, geometry predicts %d", rlvlno, bandno, prcno, len(prc.cblks), numhcblks*numvcblks)}
+					prc.cblks = prc.cblks[:ci]
+					if ci != ncb {
+						return &ErrJPCMalformed{Reason: fmt.Sprintf("level %d band %d precinct %d: enumerated %d code blocks, geometry predicts %d", rlvlno, bandno, prcno, ci, ncb)}
 					}
 				}
 				cbgxstart += 1 << cbgWexpn
@@ -547,6 +547,8 @@ func (t *jpcTileDecoder) decodeCodeBlocks() error {
 // decodePrecinctBlocks 对一个 band 的一个 precinct 中的 code block 运行 tier-1
 // 解码器。
 func (t *jpcTileDecoder) decodePrecinctBlocks(band *jpcBand, prc *jpcPrc) error {
+	var p cblkPass
+	var mq mqDecoder
 	for _, cb := range prc.cblks {
 		// Tier-1 code-block decode is the smallest interruptible JPC unit.
 		if err := contextErr(t.ctx); err != nil {
@@ -557,8 +559,7 @@ func (t *jpcTileDecoder) decodePrecinctBlocks(band *jpcBand, prc *jpcPrc) error 
 		}
 		cw, ch := cb.x1-cb.x0, cb.y1-cb.y0
 		dbase := (band.locY+cb.y0)*t.w + band.locX + cb.x0
-		p := newCblkPass(cw, ch, t.data, dbase, t.w)
-		mq := newMQDecoder(nil)
+		p.reset(cw, ch, t.data, dbase, t.w)
 		mq.resetContexts()
 	segs:
 		for _, seg := range cb.segs {
@@ -581,11 +582,11 @@ func (t *jpcTileDecoder) decodePrecinctBlocks(band *jpcBand, prc *jpcPrc) error 
 				}
 				switch passno % 3 {
 				case 0:
-					p.clnpass(mq, bpno, band.orient)
+					p.clnpass(&mq, bpno, band.orient)
 				case 1:
-					p.sigpass(mq, bpno, band.orient)
+					p.sigpass(&mq, bpno, band.orient)
 				default:
-					p.refpass(mq, bpno)
+					p.refpass(&mq, bpno)
 				}
 			}
 		}

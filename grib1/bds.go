@@ -313,3 +313,90 @@ func (d *Data) unpackContext(gctx context.Context, n int, decimalScale int) ([]f
 	}
 	return out, acc.stats(), nil
 }
+
+// unpackBDSValues unpacks the simple-packed payload into T (float64 or float32)
+// without computing summary statistics. Used by Values/Values64 where stats
+// are not requested. Arithmetic order matches unpackContext so float64 results
+// are bit-identical and float32 results match float32(v) of the float64 value.
+func unpackBDSValues[T ~float64 | ~float32](gctx context.Context, d *Data, n, decimalScale int) ([]T, error) {
+	if gctx == nil {
+		gctx = context.Background()
+	}
+	if err := gctx.Err(); err != nil {
+		return nil, fmt.Errorf("grib1: section 4: %w", err)
+	}
+	out := make([]T, n)
+	W := d.BitsPerValue
+	payload := d.Payload
+	if W == 0 {
+		v := T(d.Reference * math.Pow(10, float64(-decimalScale)))
+		for base := 0; base < n; base += bdsCancelChunk {
+			if err := gctx.Err(); err != nil {
+				return nil, fmt.Errorf("grib1: section 4: %w", err)
+			}
+			end := base + bdsCancelChunk
+			if end > n {
+				end = n
+			}
+			for i := base; i < end; i++ {
+				out[i] = v
+			}
+		}
+		return out, nil
+	}
+	if int64(n)*int64(W) > int64(len(payload))*8 {
+		avail := len(payload) * 8
+		i := avail / W
+		return nil, fmt.Errorf("grib1: section 4: reading coded value %d of %d: octetio: BitReader.ReadU: need %d bits, only %d remain",
+			i, n, W, avail-i*W)
+	}
+
+	binScale := math.Pow(2, float64(d.BinaryScale))
+	decScale := math.Pow(10, float64(-decimalScale))
+	ref := d.Reference
+	var win uint64
+	nbits, pos := 0, 0
+	mask := uint64(1)<<uint(W) - 1
+
+	for base := 0; base < n; base += bdsCancelChunk {
+		if err := gctx.Err(); err != nil {
+			return nil, fmt.Errorf("grib1: section 4: %w", err)
+		}
+		end := base + bdsCancelChunk
+		if end > n {
+			end = n
+		}
+		switch W {
+		case 8:
+			for i := base; i < end; i++ {
+				out[i] = T((ref + float64(payload[i])*binScale) * decScale)
+			}
+		case 16:
+			j := base * 2
+			for i := base; i < end; i++ {
+				x := uint32(payload[j])<<8 | uint32(payload[j+1])
+				j += 2
+				out[i] = T((ref + float64(x)*binScale) * decScale)
+			}
+		case 32:
+			j := base * 4
+			for i := base; i < end; i++ {
+				x := uint32(payload[j])<<24 | uint32(payload[j+1])<<16 | uint32(payload[j+2])<<8 | uint32(payload[j+3])
+				j += 4
+				out[i] = T((ref + float64(x)*binScale) * decScale)
+			}
+		default:
+			for i := base; i < end; i++ {
+				for nbits < W && pos < len(payload) {
+					win = win<<8 | uint64(payload[pos])
+					pos++
+					nbits += 8
+				}
+				x := uint32((win >> uint(nbits-W)) & mask)
+				nbits -= W
+				out[i] = T((ref + float64(x)*binScale) * decScale)
+			}
+		}
+	}
+	return out, nil
+}

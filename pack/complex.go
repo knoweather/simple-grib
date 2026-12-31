@@ -98,6 +98,225 @@ func complexDecodeContext(ctx context.Context, tmpl int, p ComplexPacking, data 
 		return nil, fmt.Errorf("pack: template %d: numberOfGroupsOfDataValues = 0 (constant-field complex packing is not calibrated; refuse to guess)", tmpl)
 	}
 	switch p.OrderSpatialDiff {
+	case 0:
+	case 1, 2:
+	default:
+		return nil, &ErrUnsupportedValue{Template: tmpl, Field: "order of spatial differencing", Value: int64(p.OrderSpatialDiff)}
+	}
+	if p.OctetsExtraDesc == 0 && p.OrderSpatialDiff > 0 {
+		return nil, &ErrUnsupportedValue{Template: tmpl, Field: "number of octets extra descriptors", Value: 0}
+	}
+	if p.MissingMgmt != 0 {
+		return nil, &ErrUnsupportedValue{Template: tmpl, Field: "missing value management used", Value: int64(p.MissingMgmt)}
+	}
+	if p.OrigType != 0 && p.OrigType != 1 {
+		return nil, &ErrUnsupportedValue{Template: tmpl, Field: "type of original field values", Value: int64(p.OrigType)}
+	}
+
+	order := int(p.OrderSpatialDiff)
+	noedBits := int(p.OctetsExtraDesc) * 8
+	ng := int(p.NumGroups)
+	bpv := int(p.BitsPerVal)
+	bw := int(p.BitsGroupWidths)
+	bl := int(p.BitsScaledLens)
+	if bpv > 32 || bw > 32 || bl > 32 || numValues < 0 {
+		return complexDecodeRef(tmpl, p, data, numValues)
+	}
+	if int64(ng) > int64(numValues)*4+4096 || ng > 2_000_000 {
+		// 畸形分组数上限守卫：不进入参考实现的空位宽循环（可能无界分配）。
+		return nil, fmt.Errorf("pack: template %d: numberOfGroupsOfDataValues %d out of range for numValues %d", tmpl, ng, numValues)
+	}
+
+	headerBits := (1 + order) * noedBits
+	refBits := ng * bpv
+	offWidth := (refBits + headerBits + 7) / 8
+	offLen := offWidth + (ng*bw+7)/8
+	offVals := offLen + (ng*bl+7)/8
+	dlen := len(data)
+	// 头部/refs/widths/lens 块都能读完时，整数取整保证 offVals <= len(data)，
+	// 因此不再单独检查 offVals 越界（后面宽度 0 的情形按 0 位读值处理）。
+	if headerBits > dlen*8 || refBits > dlen*8-headerBits ||
+		offWidth*8 > dlen*8 || ng*bw > dlen*8-offWidth*8 ||
+		offLen*8 > dlen*8 || ng*bl > dlen*8-offLen*8 {
+		return complexDecodeRef(tmpl, p, data, numValues)
+	}
+
+	// Read group lengths and widths upfront (small NG-sized tables); verify
+	// total count and payload bit budget before the hot value loop.
+	// 第一遍流式读组宽/组长度，只累加校验量，不分配 NG 级切片。
+	var totalLen, totalValBits int64
+	{
+		lr := bitCursor{buf: data[offLen:]}
+		wr := bitCursor{buf: data[offWidth:]}
+		maskL := uint64(1)<<uint(bl) - 1
+		maskW := uint64(1)<<uint(bw) - 1
+		for i := 0; i < ng; i++ {
+			li := int(p.TrueLastLen)
+			if i < ng-1 {
+				sl := int(lr.read(bl, maskL))
+				li = sl*int(p.LenIncrement) + int(p.RefGroupLengths)
+			}
+			wi := int(wr.read(bw, maskW)) + int(p.RefGroupWidths)
+			if wi < 0 || wi > 32 {
+				return complexDecodeRef(tmpl, p, data, numValues)
+			}
+			totalLen += int64(li)
+			totalValBits += int64(li) * int64(wi)
+		}
+	}
+	if totalValBits > int64((dlen-offVals)*8) {
+		// 位预算不足：回退参考实现，保留逐组 "bitstream exhausted" 错误定位。
+		// 此时必有 wi > 0，参考实现读到负载耗尽即失败，内存受输入位数约束。
+		return complexDecodeRef(tmpl, p, data, numValues)
+	}
+	if totalLen != int64(numValues) {
+		// 总数不符直接报错，不回退参考实现：wi = 0 时其 ReadU(0) 永不失败，
+		// 大 RefGroupLengths 会让它无界追加 coded 切片。
+		return nil, fmt.Errorf("pack: template %d: group lengths sum to %d values but numberOfValues = %d", tmpl, totalLen, numValues)
+	}
+	if numValues == 0 {
+		return []float32{}, nil
+	}
+	if order == 2 && numValues < 2 {
+		return nil, fmt.Errorf("pack: template %d: order-2 spatial differencing needs at least 2 values, got %d", tmpl, numValues)
+	}
+
+	var extras [2]int64
+	bias := int64(0)
+	if order > 0 {
+		br := octetio.NewBitReader(data)
+		for i := 0; i < order; i++ {
+			v, err := br.ReadU(noedBits)
+			if err != nil {
+				return complexDecodeRef(tmpl, p, data, numValues)
+			}
+			extras[i] = int64(v)
+		}
+		sign, _ := br.ReadU(1)
+		mag, err := br.ReadU(noedBits - 1)
+		if err != nil {
+			return complexDecodeRef(tmpl, p, data, numValues)
+		}
+		bias = int64(mag)
+		if sign != 0 {
+			bias = -bias
+		}
+	}
+
+	twoB := math.Pow(2, float64(p.B))
+	fR := float64(p.R)
+	tenMinusD := math.Pow(10, -float64(p.D))
+	out := make([]float32, numValues)
+	vc := bitCursor{buf: data[offVals:]}
+	maskL := uint64(1)<<uint(bl) - 1
+	maskW := uint64(1)<<uint(bw) - 1
+	maskR := uint64(1)<<uint(bpv) - 1
+
+	dst := 0
+	if order == 0 {
+		lr := bitCursor{buf: data[offLen:]}
+		wr := bitCursor{buf: data[offWidth:]}
+		rr := bitCursor{buf: data[headerBits/8:]}
+		for i := 0; i < ng; i++ {
+			wi := int(wr.read(bw, maskW)) + int(p.RefGroupWidths)
+			refI := int64(rr.read(bpv, maskR))
+			lenI := int(p.TrueLastLen)
+			if i < ng-1 {
+				sl := int(lr.read(bl, maskL))
+				lenI = sl*int(p.LenIncrement) + int(p.RefGroupLengths)
+			}
+			wmask := uint64(1)<<uint(wi) - 1
+			end := dst + lenI
+			for dst < end {
+				if dst&32767 == 0 {
+					if err := contextErr(ctx); err != nil {
+						return nil, err
+					}
+				}
+				d := vc.read(wi, wmask)
+				out[dst] = float32((float64(refI+int64(d))*twoB + fR) * tenMinusD)
+				dst++
+			}
+		}
+		return out, nil
+	}
+
+	raw := make([]int64, numValues)
+	lr := bitCursor{buf: data[offLen:]}
+	wr := bitCursor{buf: data[offWidth:]}
+	rr := bitCursor{buf: data[headerBits/8:]}
+	for i := 0; i < ng; i++ {
+		wi := int(wr.read(bw, maskW)) + int(p.RefGroupWidths)
+		refI := int64(rr.read(bpv, maskR))
+		lenI := int(p.TrueLastLen)
+		if i < ng-1 {
+			sl := int(lr.read(bl, maskL))
+			lenI = sl*int(p.LenIncrement) + int(p.RefGroupLengths)
+		}
+		wmask := uint64(1)<<uint(wi) - 1
+		end := dst + lenI
+		for dst < end {
+			if dst&32767 == 0 {
+				if err := contextErr(ctx); err != nil {
+					return nil, err
+				}
+			}
+			raw[dst] = refI + int64(vc.read(wi, wmask))
+			dst++
+		}
+	}
+
+	if order == 2 {
+		penultimate, last := extras[0], extras[1]
+		out[0] = float32((float64(penultimate)*twoB + fR) * tenMinusD)
+		out[1] = float32((float64(last)*twoB + fR) * tenMinusD)
+		for base := 2; base < numValues; base += cancelChunk {
+			if err := contextErr(ctx); err != nil {
+				return nil, err
+			}
+			end := base + cancelChunk
+			if end > numValues {
+				end = numValues
+			}
+			for j := base; j < end; j++ {
+				v := raw[j] + bias + last + last - penultimate
+				penultimate, last = last, v
+				out[j] = float32((float64(v)*twoB + fR) * tenMinusD)
+			}
+		}
+	} else {
+		last := extras[0]
+		out[0] = float32((float64(last)*twoB + fR) * tenMinusD)
+		for base := 1; base < numValues; base += cancelChunk {
+			if err := contextErr(ctx); err != nil {
+				return nil, err
+			}
+			end := base + cancelChunk
+			if end > numValues {
+				end = numValues
+			}
+			for j := base; j < end; j++ {
+				v := raw[j] + bias + last
+				last = v
+				out[j] = float32((float64(v)*twoB + fR) * tenMinusD)
+			}
+		}
+	}
+	return out, nil
+}
+
+func complexDecodeRef(tmpl int, p ComplexPacking, data []byte, numValues int) ([]float32, error) {
+	ctx := context.Background()
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
+	if p.NumGroups == 0 {
+		// eccodes ECC-2095 treats NG==0 as a constant field, but its return
+		// path skips the (×2^B+R)×10^(−D) scaling — an uncalibrated edge
+		// case with no real-world sample. Fail loud.
+		return nil, fmt.Errorf("pack: template %d: numberOfGroupsOfDataValues = 0 (constant-field complex packing is not calibrated; refuse to guess)", tmpl)
+	}
+	switch p.OrderSpatialDiff {
 	case 0: // plain complex packing (5.2): no header, identity reconstruction
 	case 1, 2:
 	default:
@@ -350,4 +569,23 @@ func (complexPlainUnpacker) Unpack(ctx *Context) ([]float32, error) {
 		// fields (see the type comment) — and eccodes injects the same constants.
 	}
 	return complexDecodeContext(ctx.Context, TemplateComplexPlain, p, ctx.Data, ctx.NumValues)
+}
+
+// bitCursor is a small value-local MSB-first bit reader for header blocks.
+// Callers pre-validate block bit budgets so refills never exhaust buf.
+type bitCursor struct {
+	buf   []byte
+	pos   int
+	win   uint64
+	nbits int
+}
+
+func (r *bitCursor) read(w int, mask uint64) uint64 {
+	for r.nbits < w && r.pos < len(r.buf) {
+		r.win = r.win<<8 | uint64(r.buf[r.pos])
+		r.pos++
+		r.nbits += 8
+	}
+	r.nbits -= w
+	return (r.win >> uint(r.nbits)) & mask
 }
